@@ -6,6 +6,7 @@ import {
   PermissionFlagsBits,
 } from "discord.js";
 
+import { NukeWatch, categoryOf, nukeReason, stripRefusal } from "./antinuke.js";
 import { Recorder, inspect } from "./automod.js";
 import { buildEmbed } from "./cases.js";
 import { commands, handleCommand } from "./commands.js";
@@ -39,11 +40,13 @@ function watchConsole(onStop) {
   }
 }
 
-async function logLine({ guild, settings, record }) {
+async function logLine({ guild, settings, record, extra = null }) {
   const channel = settings.logs ? guild.channels.cache.get(settings.logs) : null;
   if (!channel?.send) return;
 
-  await channel.send({ embeds: [buildEmbed(record, { guildName: guild.name })] }).catch(() => {});
+  await channel
+    .send({ embeds: [buildEmbed(record, { guildName: guild.name, extra })] })
+    .catch(() => {});
 }
 
 function exempt(message, settings) {
@@ -148,6 +151,79 @@ async function onPrefix(message, context, parsed) {
   return handleCommand(adapter, context);
 }
 
+async function onAudit(entry, guild, context) {
+  if (!guild) return;
+
+  const settings = context.store.settings(guild.id);
+  if (!settings.antinuke) return;
+
+  const kind = categoryOf(entry.action);
+  if (!kind) return;
+
+  const actorId = entry.executorId;
+  if (!actorId || actorId === context.client.user.id) return;
+
+  const verdict = context.watch.record(guild.id, actorId, kind, {
+    threshold: settings.nukethreshold,
+    windowMs: settings.nukewindow * 1_000,
+  });
+
+  if (!verdict.trigger) return;
+
+  const me = guild.members.me;
+  const member = await guild.members.fetch(actorId).catch(() => null);
+
+  const refusal = member
+    ? stripRefusal({
+        actorId,
+        ownerId: guild.ownerId,
+        meId: context.client.user.id,
+        canManageRoles: me?.permissions.has(PermissionFlagsBits.ManageRoles),
+        mePosition: me?.roles.highest.position,
+        targetPosition: member.roles.highest.position,
+      })
+    : "they are not in the server any more";
+
+  let stripped = false;
+
+  if (!refusal && member) {
+    stripped = await member.roles
+      .set(
+        [],
+        `antinuke: ${nukeReason({ count: verdict.count, kind, windowSeconds: settings.nukewindow })}`,
+      )
+      .then(() => true)
+      .catch((error) => {
+        log.error("could not strip a nuker's roles", error);
+        return false;
+      });
+  }
+
+  const record = context.store.addCase({
+    guildId: guild.id,
+    guildName: guild.name,
+    type: "antinuke",
+    targetId: actorId,
+    targetTag: member?.user.tag ?? actorId,
+    actorId: context.client.user.id,
+    actorTag: context.client.user.tag ?? "beadle",
+    reason: nukeReason({ count: verdict.count, kind, windowSeconds: settings.nukewindow }),
+    count: verdict.count,
+    source: "antinuke",
+  });
+
+  log.warn(`${record.targetTag} tripped anti-nuke in ${guild.name}: ${record.reason}`);
+
+  await logLine({
+    guild,
+    settings,
+    record,
+    extra: stripped
+      ? "Their roles were stripped. Give back what they should have once you have looked."
+      : `Their roles were not stripped: ${refusal ?? "the change failed"}.`,
+  });
+}
+
 async function onJoin(member, context) {
   const settings = context.store.settings(member.guild.id);
   if (!settings.raid) return;
@@ -247,7 +323,13 @@ export async function start() {
     ],
   });
 
-  const context = { client, store, env, recorder: new Recorder() };
+  const context = {
+    client,
+    store,
+    env,
+    recorder: new Recorder(),
+    watch: new NukeWatch(),
+  };
 
   let stopping = false;
 
@@ -310,12 +392,17 @@ export async function start() {
     onJoin(member, context).catch((error) => log.error("raid guard failed", error));
   });
 
+  client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => {
+    onAudit(entry, guild, context).catch((error) => log.error("anti-nuke failed", error));
+  });
+
   client.on(Events.Error, (error) => log.error("gateway error", error));
   client.on(Events.Warn, (message) => log.warn(message));
 
   await client.login(env.token);
 
   const timer = setInterval(() => {
+    context.watch.sweep();
     sweep(context).catch((error) => log.error("the sweep failed", error));
   }, env.sweepSeconds * 1_000);
   timer.unref?.();

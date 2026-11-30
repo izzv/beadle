@@ -24,6 +24,7 @@
 - [Prefix commands](#prefix-commands)
 - [Settings](#settings)
 - [Automod](#automod)
+- [Anti-nuke](#anti-nuke)
 - [How it works](#how-it-works)
 - [What it does not do](#what-it-does-not-do)
 - [Docker](#docker)
@@ -68,6 +69,9 @@ per-server subscription.
   layer has its own master switch.
 - **A raid guard.** Turn it on and accounts younger than you allow are kicked on
   arrival, with the reason logged.
+- **Anti-nuke.** Deleting channels or roles, or banning people, in bulk costs the
+  actor every role they have, and puts a case in the log channel. Beadle is not
+  fooled by a compromised admin account.
 - **Escalation from automod.** Five removed messages in an hour is a ten minute
   timeout, automatically, with its own case.
 - **`/doctor`.** One reply listing the log channel, roles, filters, appeal link,
@@ -113,13 +117,14 @@ instantly instead.
 | Read Message History | purge, and the automod checks |
 | Manage Messages | deleting what automod catches, purging |
 | Manage Channels | `/lock`, `/unlock`, `/slowmode` |
-| Manage Roles | `/role` |
+| Manage Roles | `/role`, and stripping a nuker's roles |
 | Manage Nicknames | `/nick` |
+| View Audit Log | anti-nuke counts who did what |
 | Kick Members | `/kick`, the raid guard |
 | Ban Members | `/ban`, `/softban`, `/unban`, temporary bans |
 | Moderate Members | `/timeout`, `/untimeout` |
 
-That is the integer `1099914374166` for an invite link. It does not need
+That is the integer `1099914374294` for an invite link. It does not need
 Administrator, but it does need the two intents above.
 
 ## Commands
@@ -184,6 +189,10 @@ The arguments go in the same order the slash command shows, with three rules:
 So `?ban @someone 7d 3600 "posting invites in #general"` is the careful form of
 the first example. `/help` at any time shows the list, and the prefix it is on.
 
+A word after the prefix that is not a command is left alone. Somebody typing
+`?` or `?what` in a conversation gets no reply, because that is chat, not a
+command with an argument missing.
+
 Mentioning the bot works instead of the prefix: `<@beadle> kick @someone bye`.
 That is useful when somebody forgets the prefix, and it costs nothing.
 
@@ -220,6 +229,9 @@ All of these are `/config`, and all of them are per server.
 | `warnthreshold` | `3` | warnings that trigger the action below, 0 is off |
 | `warnaction` | `timeout` | `timeout`, `kick`, `ban` or `none` |
 | `warntimeout` | `60` | minutes the timeout lasts when warnings reach the line |
+| `antinuke` | on | watch the audit log for someone deleting or banning in bulk |
+| `nukethreshold` | `5` | destructive actions that trip it, 0 is off |
+| `nukewindow` | `60` | seconds those actions are counted over |
 | `raid` | off | kick accounts younger than `minage` on arrival |
 | `minage` | `7` | days an account needs while raid mode is on |
 
@@ -244,6 +256,36 @@ pasting invites stops.
 
 The link filter allows anything on `linkallow`, including subdomains, so
 `tenor.com` lets `cdn.tenor.com` through. Everything else is a link.
+
+## Anti-nuke
+
+Somebody with a moderator role can delete a server in under a minute. Anti-nuke
+is the answer to that: beadle reads the audit log, counts deleted channels,
+deleted roles and bans per person, and when one person passes
+`nukethreshold` inside `nukewindow` seconds, they lose every role and the log
+channel gets a case that says what they did.
+
+```
+/config antinuke on          (the default)
+/config nukethreshold 5      (0 turns it off)
+/config nukewindow 60        (10 to 300 seconds)
+```
+
+Worth knowing before you rely on it:
+
+- Beadle counts by whoever the audit log names, so it works against any client,
+  not just commands it saw.
+- It never counts its own actions, so a `/purge` or a `/ban` by beadle cannot
+  trip it.
+- The server owner cannot be stripped. Their actions are still written to the
+  log as a case, and nothing else happens.
+- Stripping roles is the response on purpose: it is the one punishment that
+  leaves the person in the server, so a false positive during a busy raid costs
+  a role list, not an account.
+- Counts live in memory. A restart in the middle of a raid starts counting from
+  zero again, though the cases are already on disk.
+- It needs View Audit Log, and Manage Roles to do the stripping. `/doctor`
+  lists both with the rest.
 
 ## How it works
 

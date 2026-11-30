@@ -4,7 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { PermissionFlagsBits } from "discord.js";
+import { AuditLogEvent, PermissionFlagsBits } from "discord.js";
+
+import {
+  KIND_LABELS,
+  NukeWatch,
+  categoryOf,
+  nukeReason,
+  stripRefusal,
+} from "../src/antinuke.js";
 
 import {
   Recorder,
@@ -815,14 +823,16 @@ await check("the prefix is whatever the server set, and a mention always works",
 
   assert.equal(parsePrefix(commands, "hello there", { prefix: "?" }), null);
   assert.equal(parsePrefix(commands, "?", { prefix: "?" }), null, "a bare prefix is not a command");
+  assert.equal(parsePrefix(commands, "?nope", { prefix: "?" }), null, "an unknown word is chat, not an error");
+  assert.equal(parsePrefix(commands, "? nope", { prefix: "?" }), null);
+  assert.equal(parsePrefix(commands, "<@999> hello", { prefix: "?", botId: "999" }), null);
   assert.equal(parsePrefix(commands, "", { prefix: "?" }), null);
 });
 
 await check("a bad prefix command says which argument is wrong", () => {
   const at = (text) => parsePrefix(commands, text, { prefix: "?" });
 
-  assert.match(at("?nope").error, /no command called `nope`/);
-  assert.match(at("?ban").error, /user is missing/);
+  assert.match(at("?ban").error, /user is missing/, "a real command with no arguments still explains itself");
   assert.match(at("?delwarn abc").error, /number: has to be a whole number/);
   assert.match(at("?purge 9999").error, /count: cannot be over 500/);
   assert.match(at("?purge 5 <@1> maybe").error, /bots: has to be on or off/);
@@ -927,9 +937,112 @@ await check("/help lists every command and the prefix in use", async () => {
   assert.match(embed.footer.text, /prefix here: !/);
 });
 
+await check("anti-nuke only counts the three things that end a server", () => {
+  assert.equal(categoryOf(AuditLogEvent.ChannelDelete), "channel");
+  assert.equal(categoryOf(AuditLogEvent.RoleDelete), "role");
+  assert.equal(categoryOf(AuditLogEvent.MemberBanAdd), "ban");
+  assert.equal(categoryOf(AuditLogEvent.MessageDelete), null);
+  assert.equal(categoryOf(AuditLogEvent.MemberKick), null, "a kick is not a nuke");
+  assert.equal(categoryOf(undefined), null);
+  assert.equal(KIND_LABELS.channel, "channels deleted");
+});
+
+await check("the counter trips at the threshold and not before", () => {
+  const watch = new NukeWatch();
+  const options = { threshold: 3, windowMs: 60_000 };
+  const at = (now) => watch.record("g", "actor", "channel", { ...options, now });
+
+  assert.equal(at(0).trigger, false);
+  assert.equal(at(1_000).trigger, false);
+
+  const trip = at(2_000);
+  assert.equal(trip.trigger, true);
+  assert.equal(trip.count, 3);
+
+  const again = at(3_000);
+  assert.equal(again.trigger, false, "one nuke is one alert");
+  assert.equal(again.repeat, true);
+});
+
+await check("the window forgets, and every person, server and kind counts alone", () => {
+  const watch = new NukeWatch();
+  const options = { threshold: 2, windowMs: 10_000 };
+  const at = (guild, actor, kind, now) => watch.record(guild, actor, kind, { ...options, now });
+
+  assert.equal(at("g", "a", "role", 0).trigger, false);
+  assert.equal(at("g", "b", "role", 0).trigger, false);
+  assert.equal(at("g", "a", "role", 1_000).trigger, true, "two for one person trips it");
+  assert.equal(at("g", "b", "ban", 1_000).trigger, false, "kinds count apart");
+  assert.equal(at("other", "a", "role", 1_000).trigger, false, "servers count apart");
+
+  watch.sweep(60_000);
+  assert.equal(at("g", "a", "role", 60_000).trigger, false, "the old ones left the window");
+  assert.equal(at("g", "a", "role", 60_001).trigger, true, "and two fresh ones trip it again");
+});
+
+await check("a threshold of zero turns it off, and a sweep forgets stale counts", () => {
+  const watch = new NukeWatch();
+
+  assert.equal(watch.record("g", "a", "channel", { threshold: 0 }).trigger, false);
+  assert.equal(watch.record("g", "a", "channel", { threshold: 0 }).count, 0);
+
+  const options = { threshold: 2, windowMs: 1_000 };
+  watch.record("g", "a", "channel", { ...options, now: 0 });
+  watch.sweep(5_000);
+
+  assert.equal(
+    watch.record("g", "a", "channel", { ...options, now: 5_000 }).trigger,
+    false,
+    "an old count does not come back",
+  );
+  assert.equal(watch.record("g", "a", "channel", { ...options, now: 5_001 }).trigger, true);
+
+  watch.reset();
+  assert.equal(watch.record("g", "a", "channel", { ...options, now: 5_002 }).trigger, false);
+});
+
+await check("who can be stripped, and who cannot", () => {
+  const base = {
+    actorId: "a",
+    ownerId: "owner",
+    meId: "bot",
+    canManageRoles: true,
+    mePosition: 90,
+    targetPosition: 10,
+  };
+
+  assert.equal(stripRefusal(base), null);
+  assert.match(stripRefusal({ ...base, actorId: "bot" }), /me/);
+  assert.match(stripRefusal({ ...base, actorId: "owner" }), /owner/);
+  assert.match(stripRefusal({ ...base, canManageRoles: false }), /Manage Roles/);
+  assert.match(stripRefusal({ ...base, targetPosition: 90 }), /not below mine/);
+  assert.match(stripRefusal({ ...base, actorId: null }), /no one/);
+});
+
+await check("the anti-nuke case says what tripped it", () => {
+  assert.equal(
+    nukeReason({ count: 5, kind: "channel", windowSeconds: 60 }),
+    "5 channels deleted in 60 seconds",
+  );
+  assert.equal(nukeReason({ count: 2, kind: "ban", windowSeconds: 30 }), "2 bans in 30 seconds");
+  assert.match(nukeReason({ count: 1, kind: "nonsense", windowSeconds: 5 }), /destructive actions/);
+});
+
+await check("anti-nuke is wired to the audit log, one guard, and the sweep", () => {
+  const source = read("src/bot.js");
+
+  assert.match(source, /Events\.GuildAuditLogEntryCreate/);
+  assert.match(source, /stripRefusal\(/);
+  assert.match(source, /roles\s*\n?\s*\.set\(\s*\[\]/);
+  assert.match(source, /context\.watch\.sweep\(\)/);
+  assert.match(source, /type: "antinuke"/);
+  assert.match(source, /logLine\(\{[\s\S]*extra:/, "the log line carries whether the strip worked");
+});
+
 await check("the source files carry no comments", () => {
   const files = [
     "index.js",
+    "src/antinuke.js",
     "src/automod.js",
     "src/bot.js",
     "src/cases.js",

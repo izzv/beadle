@@ -62,6 +62,16 @@ export function diagnose({
   );
 
   add(
+    "anti-nuke",
+    !settings.antinuke || settings.nukethreshold > 0,
+    settings.antinuke
+      ? settings.nukethreshold > 0
+        ? `${settings.nukethreshold} actions in ${settings.nukewindow}s`
+        : "on, but with no threshold set, so nothing trips it"
+      : "off",
+  );
+
+  add(
     "raid guard",
     !settings.raid || settings.minage > 0,
     settings.raid ? `accounts younger than ${settings.minage} days are kicked` : "off",
@@ -74,6 +84,8 @@ export function diagnose({
       ["bot can time out", "ModerateMembers"],
       ["bot can delete messages", "ManageMessages"],
       ["bot can lock channels", "ManageChannels"],
+      ["bot can strip roles", "ManageRoles"],
+      ["bot can read the audit log", "ViewAuditLog"],
     ];
 
     for (const [label, permission] of wants) {

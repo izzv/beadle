@@ -18,6 +18,9 @@ export const DEFAULTS = {
   warnthreshold: 3,
   warnaction: "timeout",
   warntimeout: 60,
+  antinuke: true,
+  nukethreshold: 5,
+  nukewindow: 60,
   raid: false,
   minage: 7,
 };
@@ -95,6 +98,24 @@ export const SETTINGS = {
     max: 10_080,
     unit: "minutes",
     description: "how long the timeout for reaching them lasts",
+  },
+  antinuke: {
+    type: "boolean",
+    description: "watch the audit log and strip whoever deletes things in bulk",
+  },
+  nukethreshold: {
+    type: "integer",
+    min: 0,
+    max: 20,
+    unit: "actions",
+    description: "channel or role deletes, or bans, that trip it, 0 is off",
+  },
+  nukewindow: {
+    type: "integer",
+    min: 10,
+    max: 300,
+    unit: "seconds",
+    description: "how long the actions are counted over",
   },
   raid: { type: "boolean", description: "kick new accounts until you turn it off again" },
   minage: {

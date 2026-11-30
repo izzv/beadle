@@ -18,6 +18,7 @@ export const COLOURS = {
   slowmode: 0x5865f2,
   automod: 0x9b59b6,
   raid: 0x9b59b6,
+  antinuke: 0x992d22,
   role: 0x5865f2,
   nick: 0x5865f2,
 };
@@ -37,6 +38,7 @@ const LABELS = {
   slowmode: "Slowmode set",
   automod: "Automod",
   raid: "Raid guard",
+  antinuke: "Anti-nuke",
   role: "Roles changed",
   nick: "Nickname changed",
 };

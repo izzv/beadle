@@ -123,7 +123,7 @@ export function parsePrefix(payloads, content, { prefix = "?", botId = null } = 
 
   const name = nameToken.value.toLowerCase();
   const payload = payloads.find((command) => command.name === name);
-  if (!payload) return { name: null, error: `there is no command called \`${nameToken.value}\`` };
+  if (!payload) return null;
 
   let subcommand = null;
   let options = payload.options ?? [];

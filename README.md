@@ -73,11 +73,11 @@ per-server subscription.
 - **A raid guard.** Turn it on and accounts younger than you allow are kicked on
   arrival, with the reason logged. Turn on `raidauto` and it comes on by itself
   when a burst of accounts joins, for thirty minutes at a time.
-- **Anti-nuke.** Deleting channels or roles, banning people or handing out
-  dangerous permissions in bulk costs the actor every role they have, and puts a
-  case in the log channel, or a DM to the owner when there is none. Beadle is not
-  fooled by a compromised admin account, and a role you trust is never counted.
-  The counts survive a restart.
+- **Anti-nuke.** Deleting channels or roles, or banning people, in bulk costs the
+  actor every role they have. Handing out a dangerous permission is enough on its
+  own. Either way it puts a case in the log channel, or a DM to the owner when
+  there is none. Beadle is not fooled by a compromised admin account, and a role
+  you trust is never counted. The counts survive a restart.
 - **Escalation from automod.** Five removed messages in an hour is a ten minute
   timeout, automatically, with its own case.
 - **`/doctor`.** One reply listing the log channel, roles, filters, appeal link,
@@ -291,8 +291,10 @@ deleted roles and bans per person, and when one person passes
 `nukethreshold` inside `nukewindow` seconds, they lose every role and the log
 channel gets a case that says what they did. Granting `Administrator`,
 `Manage Guild`, `Manage Roles`, `Manage Channels`, `Ban Members` or
-`Manage Webhooks` to a role counts the same way, because that is how a stolen
-account takes a server without deleting anything.
+`Manage Webhooks` to a role does not wait for a threshold: one grant costs the
+actor their roles and gets its own `escalation` case, because that is how a
+stolen account takes a server without deleting anything. Deletes and bans still
+need `nukethreshold` of them inside the window.
 
 ```
 /config antinuke on          (the default)
@@ -320,9 +322,10 @@ Worth knowing before you rely on it:
 - Counts are written to the same json file as the cases, so a restart in the
   middle of a raid picks up where it left off instead of starting from zero.
   Anything older than the window is dropped on the way in.
-- A permission grant is one count, not an instant strip. One role edit will not
-  reach a threshold of five, but a stolen admin handing out Administrator to
-  throwaway roles will.
+- A permission grant is acted on immediately, whatever `nukethreshold` is set
+  to, and the case names the role and the permissions. Removing a permission, or
+  saving a role whose permissions did not change, is not a grant and is ignored.
+  `/config antinuke off` is the only thing that turns this off.
 - It needs View Audit Log, and Manage Roles to do the stripping. `/doctor`
   lists both with the rest.
 

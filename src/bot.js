@@ -10,8 +10,9 @@ import {
   NukeWatch,
   categoryOf,
   dangerousGrants,
+  escalationReason,
   nukeReason,
-  ownerAlert,
+  ownerNote,
   stripRefusal,
   trusted,
 } from "./antinuke.js";
@@ -203,24 +204,24 @@ async function onAudit(entry, guild, context) {
 
   if (trusted({ roleId: settings.trusted, member: fetched })) return;
 
-  const verdict = context.watch.record(guild.id, actorId, kind, {
-    threshold: settings.nukethreshold,
-    windowMs: settings.nukewindow * 1_000,
-  });
+  const verdict =
+    kind === "escalation"
+      ? { count: grants.length, trigger: true }
+      : context.watch.record(guild.id, actorId, kind, {
+          threshold: settings.nukethreshold,
+          windowMs: settings.nukewindow * 1_000,
+        });
 
-  if (verdict.count) context.store.setWatchState(context.watch.snapshot());
+  if (kind !== "escalation" && verdict.count) {
+    context.store.setWatchState(context.watch.snapshot());
+  }
+
   if (!verdict.trigger) return;
 
-  const detail = grants.length
-    ? `${entry.target?.name ? `in ${entry.target.name}, ` : ""}granted ${grants.join(", ")}`
-    : null;
-
-  const reason = nukeReason({
-    count: verdict.count,
-    kind,
-    windowSeconds: settings.nukewindow,
-    detail,
-  });
+  const reason =
+    kind === "escalation"
+      ? escalationReason({ grants, roleName: entry.target?.name ?? null })
+      : nukeReason({ count: verdict.count, kind, windowSeconds: settings.nukewindow });
 
   const me = guild.members.me;
   const member = fetched ?? (await guild.members.fetch(actorId).catch(() => null));
@@ -251,13 +252,13 @@ async function onAudit(entry, guild, context) {
   const record = context.store.addCase({
     guildId: guild.id,
     guildName: guild.name,
-    type: "antinuke",
+    type: kind === "escalation" ? "escalation" : "antinuke",
     targetId: actorId,
     targetTag: member?.user.tag ?? actorId,
     actorId: context.client.user.id,
     actorTag: context.client.user.tag ?? "beadle",
     reason,
-    count: verdict.count,
+    count: kind === "escalation" ? 0 : verdict.count,
     source: "antinuke",
   });
 
@@ -270,7 +271,15 @@ async function onAudit(entry, guild, context) {
   const logged = await logLine({ guild, settings, record, extra });
 
   if (!logged) {
-    await dmOwner({ guild, client: context.client, text: ownerAlert({ record, extra }) });
+    await dmOwner({
+      guild,
+      client: context.client,
+      text: ownerNote({
+        record,
+        extra,
+        headline: kind === "escalation" ? "a permission grant was caught" : "anti-nuke tripped",
+      }),
+    });
   }
 }
 

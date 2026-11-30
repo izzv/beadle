@@ -85,8 +85,8 @@ export function diagnose({
     !settings.antinuke || settings.nukethreshold > 0,
     settings.antinuke
       ? settings.nukethreshold > 0
-        ? `${settings.nukethreshold} actions in ${settings.nukewindow}s, permission grants included`
-        : "on, but with no threshold set, so nothing trips it"
+        ? `${settings.nukethreshold} actions in ${settings.nukewindow}s, and a permission grant strips on its own`
+        : "on, so grants still strip on their own, but deletes and bans need a threshold"
       : "off",
   );
 

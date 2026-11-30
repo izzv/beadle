@@ -11,8 +11,10 @@ import {
   NukeWatch,
   categoryOf,
   dangerousGrants,
+  escalationReason,
   nukeReason,
   ownerAlert,
+  ownerNote,
   stripRefusal,
   trusted,
 } from "../src/antinuke.js";
@@ -1141,10 +1143,37 @@ await check("the anti-nuke case says what tripped it", () => {
   );
   assert.equal(nukeReason({ count: 2, kind: "ban", windowSeconds: 30 }), "2 bans in 30 seconds");
   assert.match(nukeReason({ count: 1, kind: "nonsense", windowSeconds: 5 }), /destructive actions/);
+});
+
+await check("one permission grant is enough, and the case says which", () => {
   assert.equal(
-    nukeReason({ count: 2, kind: "escalation", windowSeconds: 60, detail: "granted Administrator" }),
-    "2 permission grants in 60 seconds: granted Administrator",
+    escalationReason({ grants: ["Administrator"], roleName: "Moderator" }),
+    'granted Administrator to the role "Moderator"',
   );
+  assert.equal(
+    escalationReason({ grants: ["ManageRoles", "ManageWebhooks"], roleName: "Helper" }),
+    'granted ManageRoles, ManageWebhooks to the role "Helper"',
+  );
+  assert.equal(escalationReason({ grants: ["BanMembers"] }), "granted BanMembers");
+  assert.match(escalationReason({}), /a dangerous permission/);
+
+  const text = ownerNote({
+    record: { number: 3, guildName: "Guild", targetTag: "admin#0001", reason: "granted Administrator" },
+    extra: "Their roles were stripped.",
+    headline: "a permission grant was caught",
+  });
+
+  assert.match(text, /a permission grant was caught/);
+  assert.doesNotMatch(text, /destructive actions/, "one grant is not a count to explain");
+  assert.match(text, /Case 3/);
+
+  const source = read("src/bot.js");
+  assert.match(
+    source,
+    /kind === "escalation"\s*\n?\s*\? \{ count: grants\.length, trigger: true \}/,
+    "a grant does not wait for a threshold",
+  );
+  assert.match(source, /type: kind === "escalation" \? "escalation" : "antinuke"/);
 });
 
 await check("nuke counts are written down, so a restart does not clear the danger", () => {
@@ -1215,12 +1244,12 @@ await check("anti-nuke is wired to the audit log, one guard, and the sweep", () 
   assert.match(source, /stripRefusal\(/);
   assert.match(source, /roles\s*\n?\s*\.set\(\s*\[\]/);
   assert.match(source, /context\.watch\.sweep\(\)/);
-  assert.match(source, /type: "antinuke"/);
+  assert.match(source, /source: "antinuke"/);
   assert.match(source, /trusted\(\{ roleId: settings\.trusted/);
   assert.match(source, /dangerousGrants\(entry\.changes\)/);
   assert.match(source, /setWatchState\(context\.watch\.snapshot\(\)\)/);
   assert.match(source, /context\.raid\.join\(/);
-  assert.match(source, /text: ownerAlert\(\{ record, extra \}\)/);
+  assert.match(source, /text: ownerNote\(/);
   assert.match(source, /text: raidAlert\(/);
   assert.match(
     source,

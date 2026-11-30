@@ -160,14 +160,14 @@ export function trusted({ roleId, member }) {
   return Boolean(member?.roles?.cache?.has(roleId));
 }
 
-export function ownerAlert({ record, extra }) {
+export function ownerNote({ record, extra, headline = "anti-nuke tripped" }) {
   const who = record.targetTag ?? record.targetId ?? "someone";
   const why = record.reason ?? "no reason recorded";
 
   return [
-    `anti-nuke tripped in **${record.guildName ?? "your server"}**`,
+    `${headline} in **${record.guildName ?? "your server"}**`,
     `${who} — ${why}`,
-    record.count ? `${record.count} destructive actions were counted.` : null,
+    record.count > 1 ? `${record.count} destructive actions were counted.` : null,
     extra,
     "No log channel is set, so this is the only copy. `/config logs` puts the next one in the server.",
     `Case ${record.number}.`,
@@ -176,7 +176,15 @@ export function ownerAlert({ record, extra }) {
     .join("\n");
 }
 
-export function nukeReason({ count, kind, windowSeconds, detail = null }) {
-  const base = `${count} ${KIND_LABELS[kind] ?? "destructive actions"} in ${windowSeconds} seconds`;
-  return detail ? `${base}: ${detail}` : base;
+export function ownerAlert({ record, extra }) {
+  return ownerNote({ record, extra });
+}
+
+export function escalationReason({ grants = [], roleName = null }) {
+  const names = grants.length ? grants.join(", ") : "a dangerous permission";
+  return roleName ? `granted ${names} to the role "${roleName}"` : `granted ${names}`;
+}
+
+export function nukeReason({ count, kind, windowSeconds }) {
+  return `${count} ${KIND_LABELS[kind] ?? "destructive actions"} in ${windowSeconds} seconds`;
 }

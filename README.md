@@ -21,6 +21,7 @@
 - [Getting started](#getting-started)
 - [Permissions](#permissions)
 - [Commands](#commands)
+- [Prefix commands](#prefix-commands)
 - [Settings](#settings)
 - [Automod](#automod)
 - [How it works](#how-it-works)
@@ -42,6 +43,8 @@ per-server subscription.
 
 ## Features
 
+- **Slash and prefix, one behaviour.** Every command works as `/ban` or
+  `?ban`, with the same checks, cases and log lines. The prefix is a setting.
 - **Cases, not chat logs.** Every ban, kick, timeout, warning, note and purge is
   a numbered case. `/case 12` shows it in full, months later.
 - **Reasons that can be fixed.** `/reason 12 typo in the rule name` rewrites a
@@ -146,11 +149,51 @@ Administrator, but it does need the two intents above.
 | `/modstats [user]` | how many cases someone has taken | staff |
 | `/config setting [value]` | everything in the table below | Manage Server |
 | `/doctor` | says what is missing or broken in the setup | Manage Server |
+| `/help` | every command, and the prefix in this server | everyone |
 | `/about` | version, uptime, source link | everyone |
 
 Staff means Moderate Members, or the role set with `/config staff`. Discord's
 default permissions hide the staff commands from everyone else, so members
 never see a command they cannot use.
+
+Every command in that table also works as a plain-text command with the prefix
+this server sets. See [prefix commands](#prefix-commands).
+
+## Prefix commands
+
+The prefix is `?` until a server changes it with `/config prefix`, and every
+slash command has a prefix form. People who moderate all day type faster than
+they click, and a prefix keeps the same case numbers, reasons and hierarchy
+checks.
+
+```
+?ban @someone 7d 3600 posting invites
+?timeout @someone 10m cooling off
+?warn @someone second warning for the same thing
+?purge 50 @someone spam
+?case 12
+?reason 12 was actually the wrong member
+```
+
+The arguments go in the same order the slash command shows, with three rules:
+
+- a mention or an id both work for people, channels and roles
+- the last argument of a command can be a whole sentence without quotes
+- anything before that which needs spaces goes in `"quotes"`
+
+So `?ban @someone 7d 3600 "posting invites in #general"` is the careful form of
+the first example. `/help` at any time shows the list, and the prefix it is on.
+
+Mentioning the bot works instead of the prefix: `<@beadle> kick @someone bye`.
+That is useful when somebody forgets the prefix, and it costs nothing.
+
+Prefix replies are ordinary messages, not ephemeral ones, so whoever ran the
+command sees the case number in the channel. Automod never filters a message
+that starts with the prefix, and the staff checks are the same ones the slash
+commands use, so nobody gains a way around them by typing instead of clicking.
+
+A prefix of `?` and a prefix of `!` behave the same; `/config prefix` takes up
+to three characters and refuses anything with a space in it.
 
 ## Settings
 
@@ -160,6 +203,7 @@ All of these are `/config`, and all of them are per server.
 | --- | --- | --- |
 | `logs` | none | every action posts here with its case number |
 | `staff` | none | a second role allowed to moderate |
+| `prefix` | `?` | what starts a plain-text command, up to three characters |
 | `dm` | on | message the person when something is done to them |
 | `appeal` | none | where to appeal, shown in that message |
 | `colour` | `#d4a24c` | the colour on informational embeds |

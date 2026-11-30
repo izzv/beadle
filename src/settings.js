@@ -1,6 +1,7 @@
 export const DEFAULTS = {
   logs: null,
   staff: null,
+  prefix: "?",
   dm: true,
   appeal: null,
   colour: "#d4a24c",
@@ -23,6 +24,11 @@ export const DEFAULTS = {
 
 export const SETTINGS = {
   logs: { type: "channel", description: "where every action is posted, with its case number" },
+  prefix: {
+    type: "string",
+    max: 3,
+    description: "what starts a plain-text command, like ?ban, up to three characters",
+  },
   staff: { type: "role", description: "a second role that can use the moderation commands" },
   dm: { type: "boolean", description: "message the person when something is done to them" },
   appeal: { type: "string", max: 200, description: "where to send people to appeal, shown in that message" },
@@ -135,6 +141,10 @@ export function parse(name, raw) {
 
     if (name === "appeal" && !/^https?:\/\/\S+$/i.test(text)) {
       return { error: "that has to start with http:// or https://" };
+    }
+
+    if (name === "prefix" && /\s/.test(text)) {
+      return { error: "a prefix cannot contain a space" };
     }
 
     if (name === "linkallow") {

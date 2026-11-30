@@ -21,6 +21,12 @@ export function diagnose({
   );
 
   add(
+    "prefix",
+    Boolean(settings.prefix),
+    settings.prefix ? `\`${settings.prefix}\`` : "none, so only slash commands and a mention work",
+  );
+
+  add(
     "staff role",
     !settings.staff || hasRole(settings.staff),
     settings.staff

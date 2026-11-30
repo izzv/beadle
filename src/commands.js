@@ -30,6 +30,7 @@ import { SETTINGS, colourOf, parse } from "./settings.js";
 const log = createLogger("commands");
 
 const MOD = PermissionFlagsBits;
+const CLEARABLE = new Set(["logs", "staff", "appeal", "colour", "linkallow"]);
 const ephemeral = (content) => ({ content, flags: MessageFlags.Ephemeral });
 const staff = (builder) => builder.setDefaultMemberPermissions(MOD.ModerateMembers);
 
@@ -105,7 +106,6 @@ export const commands = [
       .setName("ban")
       .setDescription("ban someone, for a while or for good")
       .addUserOption((option) => option.setName("user").setDescription("who").setRequired(true))
-      .addStringOption(reasonOption)
       .addStringOption((option) =>
         option
           .setName("duration")
@@ -127,7 +127,8 @@ export const commands = [
             { name: "last week", value: 604_800 },
           )
           .setRequired(false),
-      ),
+      )
+      .addStringOption(reasonOption),
   ),
 
   staff(
@@ -259,11 +260,11 @@ export const commands = [
         option.setName("count").setDescription("how many to look through, up to 500").setMinValue(1).setMaxValue(500).setRequired(true),
       )
       .addUserOption((option) => option.setName("user").setDescription("only theirs").setRequired(false))
-      .addStringOption((option) =>
-        option.setName("contains").setDescription("only ones with this text").setMaxLength(100).setRequired(false),
-      )
       .addBooleanOption((option) =>
         option.setName("bots").setDescription("only messages from bots").setRequired(false),
+      )
+      .addStringOption((option) =>
+        option.setName("contains").setDescription("only ones with this text").setMaxLength(100).setRequired(false),
       ),
   ),
 
@@ -339,6 +340,10 @@ export const commands = [
     .setName("doctor")
     .setDescription("check this server's setup against what beadle needs")
     .setDefaultMemberPermissions(MOD.ManageGuild),
+
+  new SlashCommandBuilder()
+    .setName("help")
+    .setDescription("what beadle can do, and the prefix in this server"),
 
   new SlashCommandBuilder().setName("about").setDescription("what beadle is, and where its code lives"),
   configCommand(),
@@ -821,6 +826,22 @@ async function caseView({ interaction, store, settings }) {
   return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
 }
 
+async function help({ interaction, settings }) {
+  const lines = commands.map(
+    (command) => `\`/${command.name}\` ${command.description}`,
+  );
+
+  const embed = new EmbedBuilder()
+    .setColor(colourOf(settings))
+    .setTitle("beadle")
+    .setDescription(lines.join("\n"))
+    .setFooter({
+      text: `prefix here: ${settings.prefix ?? "?"} · every command above works with it too`,
+    });
+
+  return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+}
+
 async function reason({ interaction, store }) {
   const number = interaction.options.getInteger("number", true);
   const text = interaction.options.getString("reason", true);
@@ -1121,7 +1142,7 @@ async function configure({ interaction, store }) {
   const value = readOption(interaction, setting);
 
   if (value === null) {
-    if (setting.type === "channel" || setting.type === "role" || setting.type === "string") {
+    if (CLEARABLE.has(name)) {
       store.updateSettings(interaction.guildId, { [name]: null });
       return interaction.reply(ephemeral(`\`${name}\` is cleared.`));
     }
@@ -1199,6 +1220,7 @@ export const handlers = {
   modstats,
   config: configure,
   doctor,
+  help,
   about: aboutCommand,
 };
 
@@ -1235,6 +1257,13 @@ export async function handleCommand(interaction, context) {
   }
 
   const settings = context.store.settings(interaction.guildId);
+
+  if (
+    (interaction.commandName === "config" || interaction.commandName === "doctor") &&
+    !interaction.memberPermissions?.has(MOD.ManageGuild)
+  ) {
+    return interaction.reply(ephemeral("You need Manage Server for that."));
+  }
 
   if (judged.has(interaction.commandName) && !isModerator(interaction, settings)) {
     return interaction.reply(

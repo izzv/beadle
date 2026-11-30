@@ -36,6 +36,12 @@ import {
   timeLeft,
 } from "../src/duration.js";
 import { about, canBanId, refusal } from "../src/hierarchy.js";
+import {
+  cleanPayload,
+  createAdapter,
+  parsePrefix,
+  resolveOptions,
+} from "../src/prefix.js";
 import { buildFilter, clampCount, matches, summary, tooOld } from "../src/purge.js";
 import { DEFAULTS, SETTINGS, allowedHosts, colourOf, parse } from "../src/settings.js";
 import { Store, backupOf } from "../src/store.js";
@@ -190,6 +196,13 @@ await check("settings parse their own values", () => {
 
   assert.deepEqual(parse("logs", "<#123>"), { value: "<#123>" });
   assert.deepEqual(parse("staff", { id: "456" }), { value: "456" });
+
+  assert.equal(DEFAULTS.prefix, "?");
+  assert.deepEqual(parse("prefix", "!"), { value: "!" });
+  assert.deepEqual(parse("prefix", "b."), { value: "b." });
+  assert.match(parse("prefix", "a b").error, /space/);
+  assert.match(parse("prefix", "").error, /empty/);
+  assert.match(parse("prefix", "abcd").error, /3 characters/);
 });
 
 await check("the colour reaches an embed as a number", () => {
@@ -650,6 +663,7 @@ await check("every command is named, described and unique", () => {
     "deletecase",
     "delwarn",
     "doctor",
+    "help",
     "history",
     "kick",
     "lock",
@@ -691,8 +705,8 @@ await check("the risky commands are staff only, and config is admin only", () =>
       continue;
     }
 
-    if (command.name === "about") {
-      assert.equal(command.default_member_permissions, undefined, "about is for everyone");
+    if (command.name === "about" || command.name === "help") {
+      assert.equal(command.default_member_permissions, undefined, `${command.name} is for everyone`);
       continue;
     }
 
@@ -753,6 +767,166 @@ await check("the options a moderator actually types are optional or required on 
   assert.deepEqual(role.options.map((option) => option.name), ["add", "remove"]);
 });
 
+await check("every command answers to the prefix, not just a few", () => {
+  for (const command of commands) {
+    const parsed = parsePrefix(commands, `?${command.name}`, { prefix: "?" });
+    assert.equal(parsed.name, command.name, `${command.name} has no prefix form`);
+  }
+});
+
+await check("a prefix command is split into a name and its arguments", () => {
+  const parsed = parsePrefix(commands, "?ban <@111> 7d 3600 spamming", { prefix: "?" });
+
+  assert.equal(parsed.error, undefined);
+  assert.equal(parsed.name, "ban");
+  assert.deepEqual(parsed.options, { user: "111", duration: "7d", delete: 3600, reason: "spamming" });
+});
+
+await check("prefix commands read the shapes people actually type", () => {
+  const at = (text) => parsePrefix(commands, text, { prefix: "?" });
+
+  assert.equal(at("?timeout <@111> 10m being loud").options.reason, "being loud");
+  assert.equal(at('?ban <@!111> 7d 0 "spam and ads"').options.reason, "spam and ads");
+  assert.equal(at("?kick 111222333444555666 bye").options.user, "111222333444555666", "a bare id works");
+  assert.match(at("?kick 111 bye").error, /mention them or give their id/, "a number too short to be an id is not one");
+
+  const yes = at("?purge 10 <@111> yes hello there");
+  assert.equal(yes.options.bots, true);
+  assert.equal(yes.options.contains, "hello there", "the last argument takes the rest of the line");
+  assert.equal(at("?purge 10 <@111> no hello").options.bots, false);
+
+  assert.deepEqual(at("?role add <@1> <@&2>"), {
+    name: "role",
+    subcommand: "add",
+    options: { user: "1", role: "2" },
+  });
+  assert.deepEqual(at("?config logs <#5>"), {
+    name: "config",
+    subcommand: "logs",
+    options: { value: "5" },
+  });
+});
+
+await check("the prefix is whatever the server set, and a mention always works", () => {
+  assert.equal(parsePrefix(commands, "!warn <@1> hi", { prefix: "!" }).name, "warn");
+  assert.equal(parsePrefix(commands, "?warn <@1> hi", { prefix: "!" }), null, "the wrong prefix is chat");
+  assert.equal(parsePrefix(commands, "?WARN <@1> hi", { prefix: "?" }).name, "warn");
+  assert.equal(parsePrefix(commands, "<@999> kick <@1> bye", { prefix: "?", botId: "999" }).name, "kick");
+
+  assert.equal(parsePrefix(commands, "hello there", { prefix: "?" }), null);
+  assert.equal(parsePrefix(commands, "?", { prefix: "?" }), null, "a bare prefix is not a command");
+  assert.equal(parsePrefix(commands, "", { prefix: "?" }), null);
+});
+
+await check("a bad prefix command says which argument is wrong", () => {
+  const at = (text) => parsePrefix(commands, text, { prefix: "?" });
+
+  assert.match(at("?nope").error, /no command called `nope`/);
+  assert.match(at("?ban").error, /user is missing/);
+  assert.match(at("?delwarn abc").error, /number: has to be a whole number/);
+  assert.match(at("?purge 9999").error, /count: cannot be over 500/);
+  assert.match(at("?purge 5 <@1> maybe").error, /bots: has to be on or off/);
+  assert.match(at("?role").error, /needs one of: add, remove/);
+  assert.match(at("?case 3 4").error, /more after the last argument/);
+  assert.match(at("?kick nothing").error, /user: mention them or give their id/);
+});
+
+await check("prefix arguments become the objects the handlers expect", async () => {
+  const guild = {
+    members: { fetch: async (id) => ({ id, user: { id, tag: `u${id}#0001` } }) },
+    channels: { cache: new Map([["5", { id: "5", name: "logs" }]]) },
+    roles: { cache: new Map([["2", { id: "2", name: "staff" }]]) },
+  };
+  const client = { users: { fetch: async (id) => ({ id, tag: `u${id}#0001` }) } };
+  const role = commands.find((command) => command.name === "role");
+
+  const resolved = await resolveOptions(role, parsePrefix(commands, "?role add <@1> <@&2>", { prefix: "?" }), {
+    guild,
+    client,
+  });
+
+  assert.equal(resolved.options.get("user").tag, "u1#0001");
+  assert.equal(resolved.options.get("role").name, "staff");
+
+  const missing = await resolveOptions(
+    role,
+    parsePrefix(commands, "?role add <@1> <@&9>", { prefix: "?" }),
+    { guild, client },
+  );
+  assert.match(missing.error, /cannot find/);
+
+  const channel = await resolveOptions(
+    commands.find((command) => command.name === "slowmode"),
+    parsePrefix(commands, "?slowmode 5 <#5>", { prefix: "?" }),
+    { guild, client },
+  );
+  assert.equal(channel.options.get("channel").name, "logs");
+});
+
+await check("an adapter makes a message look like an interaction", async () => {
+  const sent = [];
+  const message = {
+    guildId: "g",
+    guild: {},
+    channel: { send: async (payload) => sent.push(payload) },
+    channelId: "c",
+    author: { id: "9" },
+    member: { permissions: { has: () => true } },
+    reply: async (payload) => {
+      sent.push(payload);
+      return { edit: async (next) => sent.push(next) };
+    },
+  };
+
+  const parsed = parsePrefix(commands, "?note <@1> keeps spamming", { prefix: "?" });
+  const adapter = createAdapter({
+    message,
+    parsed,
+    options: new Map([
+      ["user", { id: "1" }],
+      ["note", "keeps spamming"],
+    ]),
+    client: {},
+  });
+
+  assert.equal(adapter.commandName, "note");
+  assert.equal(adapter.guildId, "g");
+  assert.equal(adapter.user.id, "9");
+  assert.equal(adapter.inGuild(), true);
+  assert.equal(adapter.isChatInputCommand(), true);
+  assert.equal(adapter.options.getString("note"), "keeps spamming");
+  assert.equal(adapter.options.getUser("user", true).id, "1");
+
+  await adapter.reply({ content: "done", flags: 64 });
+  assert.deepEqual(sent[0], { content: "done" }, "the ephemeral flag has no meaning in a channel");
+
+  await adapter.deferReply();
+  assert.equal(sent[1].content, "on it…", "a placeholder goes out first");
+  assert.equal(adapter.deferred, true);
+
+  await adapter.editReply("edited");
+  assert.deepEqual(sent[2], { content: "edited" });
+
+  assert.deepEqual(cleanPayload("plain"), { content: "plain" });
+});
+
+await check("/help lists every command and the prefix in use", async () => {
+  let replied;
+  const interaction = {
+    reply: async (payload) => {
+      replied = payload;
+    },
+  };
+
+  await handlers.help({ interaction, settings: { ...DEFAULTS, prefix: "!" } });
+
+  const embed = replied.embeds[0].toJSON();
+  for (const command of commands) {
+    assert.ok(embed.description.includes(`\`/${command.name}\``), `${command.name} is missing from /help`);
+  }
+  assert.match(embed.footer.text, /prefix here: !/);
+});
+
 await check("the source files carry no comments", () => {
   const files = [
     "index.js",
@@ -765,6 +939,7 @@ await check("the source files carry no comments", () => {
     "src/duration.js",
     "src/hierarchy.js",
     "src/logger.js",
+    "src/prefix.js",
     "src/purge.js",
     "src/settings.js",
     "src/store.js",

@@ -8,9 +8,10 @@ import {
 
 import { Recorder, inspect } from "./automod.js";
 import { buildEmbed } from "./cases.js";
-import { handleCommand, writeCase } from "./commands.js";
+import { commands, handleCommand } from "./commands.js";
 import { config, problems } from "./config.js";
 import { createLogger } from "./logger.js";
+import { createAdapter, parsePrefix, resolveOptions } from "./prefix.js";
 import { Store } from "./store.js";
 
 const log = createLogger("beadle");
@@ -122,6 +123,29 @@ async function onMessage(message, context) {
 
   await logLine({ guild: message.guild, settings, record });
   await punishAutomod({ message, context, settings, hit, record });
+}
+
+async function onPrefix(message, context, parsed) {
+  if (parsed.error) return message.reply(parsed.error);
+
+  const payload = commands.find((command) => command.name === parsed.name);
+  if (!payload) return null;
+
+  const resolved = await resolveOptions(payload, parsed, {
+    guild: message.guild,
+    client: context.client,
+  });
+
+  if (resolved.error) return message.reply(resolved.error);
+
+  const adapter = createAdapter({
+    message,
+    parsed,
+    options: resolved.options,
+    client: context.client,
+  });
+
+  return handleCommand(adapter, context);
 }
 
 async function onJoin(member, context) {
@@ -262,6 +286,23 @@ export async function start() {
   });
 
   client.on(Events.MessageCreate, (message) => {
+    if (!message.inGuild() || message.author.bot) return;
+
+    const parsed = parsePrefix(commands, message.content, {
+      prefix: store.settings(message.guildId).prefix,
+      botId: client.user?.id,
+    });
+
+    if (parsed) {
+      onPrefix(message, context, parsed).catch((error) => {
+        log.error(`prefix command ${parsed.name ?? "?"} failed`, error);
+        message
+          .reply("That did not work. The error is in the bot's log.")
+          .catch(() => {});
+      });
+      return;
+    }
+
     onMessage(message, context).catch((error) => log.error("automod failed", error));
   });
 

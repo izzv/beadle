@@ -70,8 +70,9 @@ per-server subscription.
 - **A raid guard.** Turn it on and accounts younger than you allow are kicked on
   arrival, with the reason logged.
 - **Anti-nuke.** Deleting channels or roles, or banning people, in bulk costs the
-  actor every role they have, and puts a case in the log channel. Beadle is not
-  fooled by a compromised admin account.
+  actor every role they have, and puts a case in the log channel, or a DM to the
+  owner when there is none. Beadle is not fooled by a compromised admin account,
+  and a role you trust is never counted.
 - **Escalation from automod.** Five removed messages in an hour is a ten minute
   timeout, automatically, with its own case.
 - **`/doctor`.** One reply listing the log channel, roles, filters, appeal link,
@@ -232,6 +233,7 @@ All of these are `/config`, and all of them are per server.
 | `antinuke` | on | watch the audit log for someone deleting or banning in bulk |
 | `nukethreshold` | `5` | destructive actions that trip it, 0 is off |
 | `nukewindow` | `60` | seconds those actions are counted over |
+| `trusted` | none | a role anti-nuke never counts, for your cleanup crew |
 | `raid` | off | kick accounts younger than `minage` on arrival |
 | `minage` | `7` | days an account needs while raid mode is on |
 
@@ -277,6 +279,12 @@ Worth knowing before you rely on it:
   not just commands it saw.
 - It never counts its own actions, so a `/purge` or a `/ban` by beadle cannot
   trip it.
+- `/config trusted` is the release valve: anyone with that role is never counted
+  and never stripped. Give it to whoever does real cleanups — an admin deleting
+  a category of dead channels on purpose should not lose their roles for it.
+- If no log channel is set, the case still goes to the guild owner by DM. A
+  nuke is not something to find out about later because `/config logs` was
+  never run, and the DM says exactly that.
 - The server owner cannot be stripped. Their actions are still written to the
   log as a case, and nothing else happens.
 - Stripping roles is the response on purpose: it is the one punishment that

@@ -21,6 +21,7 @@ export const DEFAULTS = {
   antinuke: true,
   nukethreshold: 5,
   nukewindow: 60,
+  trusted: null,
   raid: false,
   minage: 7,
 };
@@ -116,6 +117,10 @@ export const SETTINGS = {
     max: 300,
     unit: "seconds",
     description: "how long the actions are counted over",
+  },
+  trusted: {
+    type: "role",
+    description: "a role anti-nuke never counts, for people who clean up on purpose",
   },
   raid: { type: "boolean", description: "kick new accounts until you turn it off again" },
   minage: {

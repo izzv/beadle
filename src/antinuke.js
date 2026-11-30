@@ -88,6 +88,27 @@ export function stripRefusal({
   return null;
 }
 
+export function trusted({ roleId, member }) {
+  if (!roleId) return false;
+  return Boolean(member?.roles?.cache?.has(roleId));
+}
+
+export function ownerAlert({ record, extra }) {
+  const who = record.targetTag ?? record.targetId ?? "someone";
+  const why = record.reason ?? "no reason recorded";
+
+  return [
+    `anti-nuke tripped in **${record.guildName ?? "your server"}**`,
+    `${who} — ${why}`,
+    record.count ? `${record.count} destructive actions were counted.` : null,
+    extra,
+    "No log channel is set, so this is the only copy. `/config logs` puts the next one in the server.",
+    `Case ${record.number}.`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 export function nukeReason({ count, kind, windowSeconds }) {
   return `${count} ${KIND_LABELS[kind] ?? "destructive actions"} in ${windowSeconds} seconds`;
 }

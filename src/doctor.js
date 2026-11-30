@@ -72,6 +72,16 @@ export function diagnose({
   );
 
   add(
+    "trusted role",
+    !settings.trusted || hasRole(settings.trusted),
+    settings.trusted
+      ? hasRole(settings.trusted)
+        ? `<@&${settings.trusted}>`
+        : `<@&${settings.trusted}> is gone, so anti-nuke counts everyone again`
+      : "not set, so anti-nuke counts every role",
+  );
+
+  add(
     "raid guard",
     !settings.raid || settings.minage > 0,
     settings.raid ? `accounts younger than ${settings.minage} days are kicked` : "off",

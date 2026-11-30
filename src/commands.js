@@ -30,7 +30,7 @@ import { SETTINGS, colourOf, parse } from "./settings.js";
 const log = createLogger("commands");
 
 const MOD = PermissionFlagsBits;
-const CLEARABLE = new Set(["logs", "staff", "appeal", "colour", "linkallow"]);
+const CLEARABLE = new Set(["logs", "staff", "appeal", "colour", "linkallow", "trusted"]);
 const ephemeral = (content) => ({ content, flags: MessageFlags.Ephemeral });
 const staff = (builder) => builder.setDefaultMemberPermissions(MOD.ModerateMembers);
 

@@ -6,7 +6,14 @@ import {
   PermissionFlagsBits,
 } from "discord.js";
 
-import { NukeWatch, categoryOf, nukeReason, stripRefusal } from "./antinuke.js";
+import {
+  NukeWatch,
+  categoryOf,
+  nukeReason,
+  ownerAlert,
+  stripRefusal,
+  trusted,
+} from "./antinuke.js";
 import { Recorder, inspect } from "./automod.js";
 import { buildEmbed } from "./cases.js";
 import { commands, handleCommand } from "./commands.js";
@@ -42,11 +49,28 @@ function watchConsole(onStop) {
 
 async function logLine({ guild, settings, record, extra = null }) {
   const channel = settings.logs ? guild.channels.cache.get(settings.logs) : null;
-  if (!channel?.send) return;
+  if (!channel?.send) return false;
 
   await channel
     .send({ embeds: [buildEmbed(record, { guildName: guild.name, extra })] })
     .catch(() => {});
+
+  return true;
+}
+
+async function dmOwner({ guild, client, record, extra }) {
+  if (!guild.ownerId) return false;
+
+  const owner = await client.users.fetch(guild.ownerId).catch(() => null);
+  if (!owner?.send) return false;
+
+  return owner
+    .send(ownerAlert({ record, extra }))
+    .then(() => true)
+    .catch((error) => {
+      log.warn("could not message the owner about anti-nuke", error);
+      return false;
+    });
 }
 
 function exempt(message, settings) {
@@ -163,6 +187,12 @@ async function onAudit(entry, guild, context) {
   const actorId = entry.executorId;
   if (!actorId || actorId === context.client.user.id) return;
 
+  const fetched = settings.trusted
+    ? await guild.members.fetch(actorId).catch(() => null)
+    : null;
+
+  if (trusted({ roleId: settings.trusted, member: fetched })) return;
+
   const verdict = context.watch.record(guild.id, actorId, kind, {
     threshold: settings.nukethreshold,
     windowMs: settings.nukewindow * 1_000,
@@ -171,7 +201,7 @@ async function onAudit(entry, guild, context) {
   if (!verdict.trigger) return;
 
   const me = guild.members.me;
-  const member = await guild.members.fetch(actorId).catch(() => null);
+  const member = fetched ?? (await guild.members.fetch(actorId).catch(() => null));
 
   const refusal = member
     ? stripRefusal({
@@ -214,14 +244,13 @@ async function onAudit(entry, guild, context) {
 
   log.warn(`${record.targetTag} tripped anti-nuke in ${guild.name}: ${record.reason}`);
 
-  await logLine({
-    guild,
-    settings,
-    record,
-    extra: stripped
-      ? "Their roles were stripped. Give back what they should have once you have looked."
-      : `Their roles were not stripped: ${refusal ?? "the change failed"}.`,
-  });
+  const extra = stripped
+    ? "Their roles were stripped. Give back what they should have once you have looked."
+    : `Their roles were not stripped: ${refusal ?? "the change failed"}.`;
+
+  const logged = await logLine({ guild, settings, record, extra });
+
+  if (!logged) await dmOwner({ guild, client: context.client, record, extra });
 }
 
 async function onJoin(member, context) {

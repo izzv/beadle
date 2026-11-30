@@ -11,7 +11,9 @@ import {
   NukeWatch,
   categoryOf,
   nukeReason,
+  ownerAlert,
   stripRefusal,
+  trusted,
 } from "../src/antinuke.js";
 
 import {
@@ -204,6 +206,9 @@ await check("settings parse their own values", () => {
 
   assert.deepEqual(parse("logs", "<#123>"), { value: "<#123>" });
   assert.deepEqual(parse("staff", { id: "456" }), { value: "456" });
+
+  assert.equal(DEFAULTS.trusted, null);
+  assert.deepEqual(parse("trusted", { id: "789" }), { value: "789" });
 
   assert.equal(DEFAULTS.prefix, "?");
   assert.deepEqual(parse("prefix", "!"), { value: "!" });
@@ -607,7 +612,7 @@ await check("the doctor says what is missing and what is fine", () => {
 
 await check("a deleted channel or role is named as gone", () => {
   const rows = diagnose({
-    settings: { ...DEFAULTS, logs: "gone", staff: "gone", appeal: null },
+    settings: { ...DEFAULTS, logs: "gone", staff: "gone", trusted: "gone", appeal: null },
     hasChannel: () => false,
     hasRole: () => false,
   });
@@ -615,6 +620,8 @@ await check("a deleted channel or role is named as gone", () => {
 
   assert.match(byLabel["log channel"].detail, /gone/);
   assert.match(byLabel["staff role"].detail, /gone/);
+  assert.match(byLabel["trusted role"].detail, /gone/);
+  assert.equal(byLabel["trusted role"].ok, false);
   assert.equal(byLabel["log channel"].ok, false);
 });
 
@@ -1019,6 +1026,37 @@ await check("who can be stripped, and who cannot", () => {
   assert.match(stripRefusal({ ...base, actorId: null }), /no one/);
 });
 
+await check("a trusted role keeps its people out of anti-nuke entirely", () => {
+  const member = { roles: { cache: { has: (id) => id === "trusted" } } };
+
+  assert.equal(trusted({ roleId: "trusted", member }), true);
+  assert.equal(trusted({ roleId: "other", member }), false);
+  assert.equal(trusted({ roleId: null, member }), false, "no role set means everyone is counted");
+  assert.equal(trusted({ roleId: "trusted", member: null }), false, "somebody who left has no roles to trust");
+  assert.equal(trusted({ roleId: "trusted", member: {} }), false);
+});
+
+await check("the owner hears about a nuke when there is nowhere to log it", () => {
+  const text = ownerAlert({
+    record: {
+      number: 7,
+      guildName: "Guild",
+      targetId: "1",
+      targetTag: "nuke#0001",
+      reason: "5 channels deleted in 60 seconds",
+    },
+    extra: "Their roles were stripped.",
+  });
+
+  assert.match(text, /\*\*Guild\*\*/);
+  assert.match(text, /nuke#0001/);
+  assert.match(text, /5 channels deleted in 60 seconds/);
+  assert.match(text, /roles were stripped/i);
+  assert.match(text, /\/config logs/);
+  assert.match(text, /Case 7/);
+  assert.equal(ownerAlert({ record: { number: 1 }, extra: null }).includes("undefined"), false);
+});
+
 await check("the anti-nuke case says what tripped it", () => {
   assert.equal(
     nukeReason({ count: 5, kind: "channel", windowSeconds: 60 }),
@@ -1036,7 +1074,13 @@ await check("anti-nuke is wired to the audit log, one guard, and the sweep", () 
   assert.match(source, /roles\s*\n?\s*\.set\(\s*\[\]/);
   assert.match(source, /context\.watch\.sweep\(\)/);
   assert.match(source, /type: "antinuke"/);
-  assert.match(source, /logLine\(\{[\s\S]*extra:/, "the log line carries whether the strip worked");
+  assert.match(source, /trusted\(\{ roleId: settings\.trusted/);
+  assert.match(source, /if \(!logged\) await dmOwner\(/);
+  assert.match(
+    source,
+    /logLine\(\{ guild, settings, record, extra \}\)/,
+    "the log line carries whether the strip worked",
+  );
 });
 
 await check("the source files carry no comments", () => {

@@ -1,0 +1,262 @@
+<div align="center">
+
+![license](https://img.shields.io/badge/license-MIT-d4a24c?style=for-the-badge)
+![node](https://img.shields.io/badge/node-22.12%2B-d4a24c?style=for-the-badge&logo=node.js&logoColor=white)
+![database](https://img.shields.io/badge/database-one%20json%20file-d4a24c?style=for-the-badge)
+[![stars](https://img.shields.io/github/stars/izzv/beadle?style=for-the-badge&color=d4a24c)](https://github.com/izzv/beadle/stargazers)
+
+<br>
+
+<img src="assets/wordmark.svg" alt="beadle" width="300">
+
+**A moderation bot that keeps its own records.**
+
+<br>
+</div>
+
+## Contents
+
+- [Why](#why)
+- [Features](#features)
+- [Getting started](#getting-started)
+- [Permissions](#permissions)
+- [Commands](#commands)
+- [Settings](#settings)
+- [Automod](#automod)
+- [How it works](#how-it-works)
+- [What it does not do](#what-it-does-not-do)
+- [Docker](#docker)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Why
+
+Moderation bots are the part of a server nobody looks at until something goes
+wrong. When it does, you want to know who did what, why, and how long it lasts,
+without opening a dashboard somebody else hosts.
+
+beadle does that. Every action becomes a numbered case with a reason, an actor
+and a length. The cases live in one json file you can open, grep, back up or
+delete. There is no database server, no web panel, no account to make, and no
+per-server subscription.
+
+## Features
+
+- **Cases, not chat logs.** Every ban, kick, timeout, warning, note and purge is
+  a numbered case. `/case 12` shows it in full, months later.
+- **Reasons that can be fixed.** `/reason 12 typo in the rule name` rewrites a
+  case; `/deletecase` strikes it from the record without reusing the number.
+- **Temporary bans.** `/ban duration:7d` lifts itself. A sweep every
+  `SWEEP_INTERVAL` seconds checks the file, unbans what is due, and writes an
+  `unban` case for it, so the record stays honest.
+- **Warnings that escalate.** Set a threshold and an action; the warning that
+  reaches it applies the timeout, kick or ban, and the warnings it used are
+  marked spent so it does not happen twice.
+- **Hierarchy that holds.** Nobody moderates themselves, the owner or the bot,
+  and a role at or above someone's highest is out of reach for them and for
+  beadle. It refuses before Discord has to.
+- **Notes nobody else sees.** `/note` is staff-only, kept on the record, never
+  messaged to the person it is about.
+- **A log channel that tells the story.** Every action posts an embed with the
+  case number, the reason and the length, including automod removals and
+  expiries.
+- **Automod with an off switch per filter.** Invites, links, mention floods,
+  spam windows, repeats, caps and emoji floods. Each is a setting, and the whole
+  layer has its own master switch.
+- **A raid guard.** Turn it on and accounts younger than you allow are kicked on
+  arrival, with the reason logged.
+- **Escalation from automod.** Five removed messages in an hour is a ten minute
+  timeout, automatically, with its own case.
+- **`/doctor`.** One reply listing the log channel, roles, filters, appeal link,
+  bot permissions and the message content intent, saying which are missing.
+- **One json file.** `data/beadle.db` is json, named that way because that is
+  what everyone looks for.
+
+## Getting started
+
+1. Make an application at
+   [discord.com/developers/applications](https://discord.com/developers/applications).
+2. **Bot** → reset the token → copy it.
+3. **Bot** → **Privileged Gateway Intents** → turn on **Server Members** and
+   **Message Content**. Automod cannot read anything without the second one, and
+   `/doctor` says so if it is off.
+4. **OAuth2** → invite it with the `bot` and `applications.commands` scopes.
+   Permissions are below, or just use `1099914374166`.
+5. Install and run it:
+
+```bash
+git clone https://github.com/izzv/beadle.git
+cd beadle
+npm install
+cp .env.example .env   # token and client id
+npm run deploy         # registers the slash commands
+npm start
+```
+
+6. In the server, run `/config logs` with the channel you want cases posted to,
+   then `/doctor`. The bot works before that, but nobody sees what it did.
+
+Global commands can take an hour to appear the first time. Put a `GUILD_ID` in
+`.env` while you set things up and `npm run deploy` registers into that server
+instantly instead.
+
+## Permissions
+
+| permission | why |
+| --- | --- |
+| View Channels | it has to see the channels it moderates |
+| Send Messages | replies, and the log channel |
+| Embed Links | case embeds |
+| Read Message History | purge, and the automod checks |
+| Manage Messages | deleting what automod catches, purging |
+| Manage Channels | `/lock`, `/unlock`, `/slowmode` |
+| Manage Roles | `/role` |
+| Manage Nicknames | `/nick` |
+| Kick Members | `/kick`, the raid guard |
+| Ban Members | `/ban`, `/softban`, `/unban`, temporary bans |
+| Moderate Members | `/timeout`, `/untimeout` |
+
+That is the integer `1099914374166` for an invite link. It does not need
+Administrator, but it does need the two intents above.
+
+## Commands
+
+| command | what it does | who |
+| --- | --- | --- |
+| `/ban user [reason] [duration] [delete]` | ban for good, or for as long as you say | staff |
+| `/unban user [reason]` | lift a ban, by id or name | staff |
+| `/kick user [reason]` | remove someone without banning them | staff |
+| `/softban user [reason]` | ban then unban, clearing a week of their messages | staff |
+| `/timeout user duration [reason]` | mute for up to 28 days | staff |
+| `/untimeout user [reason]` | lift a mute | staff |
+| `/warn user [reason]` | add a warning, and escalate if it is the one that reaches the line | staff |
+| `/warnings user` | what they are carrying, and what happens at the threshold | staff |
+| `/delwarn number` | take one warning off the record | staff |
+| `/note user note` | remember something about someone, privately | staff |
+| `/history user` | every case they have, newest first | staff |
+| `/case number` | one case in full | staff |
+| `/reason number reason` | rewrite a case's reason | staff |
+| `/deletecase number` | strike a case, keeping the number | staff |
+| `/purge count [user] [contains] [bots]` | look through up to 500 messages and delete the ones that match | staff |
+| `/slowmode seconds [channel]` | set a channel's rate limit, 0 turns it off | staff |
+| `/lock [channel] [reason]` | stop `@everyone` from talking | staff |
+| `/unlock [channel] [reason]` | let them talk again | staff |
+| `/role add\|remove user role` | give or take a role | staff |
+| `/nick user [name]` | change or clear a nickname | staff |
+| `/modstats [user]` | how many cases someone has taken | staff |
+| `/config setting [value]` | everything in the table below | Manage Server |
+| `/doctor` | says what is missing or broken in the setup | Manage Server |
+| `/about` | version, uptime, source link | everyone |
+
+Staff means Moderate Members, or the role set with `/config staff`. Discord's
+default permissions hide the staff commands from everyone else, so members
+never see a command they cannot use.
+
+## Settings
+
+All of these are `/config`, and all of them are per server.
+
+| setting | default | what it does |
+| --- | --- | --- |
+| `logs` | none | every action posts here with its case number |
+| `staff` | none | a second role allowed to moderate |
+| `dm` | on | message the person when something is done to them |
+| `appeal` | none | where to appeal, shown in that message |
+| `colour` | `#d4a24c` | the colour on informational embeds |
+| `automod` | on | the whole automod layer |
+| `invites` | on | delete messages with a server invite |
+| `links` | off | delete messages with a link |
+| `linkallow` | `tenor.com,giphy.com` | domains the link filter lets through |
+| `spam` | `6` | messages inside the window that count as spam, 0 is off |
+| `spamwindow` | `8` | how many seconds that window is |
+| `mentions` | `6` | mentions in one message before it is removed, 0 is off |
+| `caps` | `70` | percentage of capitals that counts as shouting, 0 is off |
+| `emojis` | `10` | emojis in one message before it is removed, 0 is off |
+| `duplicates` | on | the same message three times in a row |
+| `warnthreshold` | `3` | warnings that trigger the action below, 0 is off |
+| `warnaction` | `timeout` | `timeout`, `kick`, `ban` or `none` |
+| `warntimeout` | `60` | minutes the timeout lasts when warnings reach the line |
+| `raid` | off | kick accounts younger than `minage` on arrival |
+| `minage` | `7` | days an account needs while raid mode is on |
+
+`/config` with no value clears a channel, role or text setting, and shows the
+error for a number or a switch.
+
+## Automod
+
+Messages are checked in a fixed order, and the first filter that matches is the
+reason recorded: invites, links, mentions, spam, repeats, caps, emojis. That
+means a message that is both shouting and an invite is recorded as an invite,
+which is the more useful reason to read later.
+
+Removals are cases of type `automod`, posted to the log channel with the filter
+and what it saw (`12 emojis in one message`). People with Manage Messages, and
+the staff role, are never filtered. Bots are never filtered either.
+
+Five removals for the same person inside an hour applies a ten minute timeout
+with its own case. That number is deliberate and not a setting: it is high
+enough that a busy conversation does not trip it, and low enough that someone
+pasting invites stops.
+
+The link filter allows anything on `linkallow`, including subdomains, so
+`tenor.com` lets `cdn.tenor.com` through. Everything else is a link.
+
+## How it works
+
+`data/beadle.db` holds two things: settings per server, and cases per server
+with a counter. It is written on a 250ms timer, atomically, so a burst of cases
+is one write and a crash mid-write leaves the old file alone. Every successful
+write leaves the version before it in `data/beadle.db.bak`.
+
+If the file is corrupt the bot refuses to boot and says which file and why,
+rather than starting empty and writing over it. That is the one behaviour worth
+knowing before you deploy it: a broken file is a stop, not a fresh start.
+
+Temporary bans are checked by a timer, not by sleeping until they are due, so a
+restart does not lose them. When a ban is due the bot marks it expired, unbans
+the id, and writes an `unban` case that names the ban it came from. If the ban
+was already lifted by hand, the case still gets written and the log says so.
+
+Cases are never deleted. `/deletecase` marks a case removed and keeps its number,
+so `#12` means the same thing forever. `/delwarn` does the same for warnings,
+which is why a warning can stop counting without the history losing it.
+
+## What it does not do
+
+Deliberately, for now:
+
+- no web dashboard
+- no tickets or support channels
+- no music, levels or economy
+- no appeal portal, only a link to yours
+- no per-role automod exemptions beyond staff
+- no translations
+
+If you need a dashboard, [Sapphire](https://sapphirejs.dev) or
+[Discord Tickets](https://discordtickets.app) do more. beadle is the one you can
+read in an afternoon.
+
+## Docker
+
+```bash
+docker build -t beadle .
+docker run -d --env-file .env \
+  -v "$PWD/data:/app/data" \
+  beadle
+```
+
+Or `docker compose up -d`, which does the same thing with `docker-compose.yml`.
+
+The volume matters. Without it you lose every case when the container is
+replaced, and the cases are the point.
+
+## Contributing
+
+Issues and pull requests are welcome. `npm run check` runs the tests without a
+token, a database or a Discord connection, so run that before sending anything.
+The tests cover the parts where being wrong is quiet: lengths, hierarchy,
+filters, case numbering, escalation and the file.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Not affiliated with or endorsed by Discord Inc.

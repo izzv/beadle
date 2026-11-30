@@ -1,0 +1,886 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { PermissionFlagsBits } from "discord.js";
+
+import {
+  Recorder,
+  capsRatio,
+  countEmojis,
+  hasDisallowedLink,
+  hasInvite,
+  hostsIn,
+  inspect,
+  repeated,
+} from "../src/automod.js";
+import {
+  buildEmbed,
+  dmBody,
+  durationOf,
+  escalationAction,
+  historyLines,
+  labelOf,
+} from "../src/cases.js";
+import { start } from "../src/bot.js";
+import { commands, handlers } from "../src/commands.js";
+import { config, problems } from "../src/config.js";
+import { diagnose, renderDiagnosis } from "../src/doctor.js";
+import {
+  BAN_MAX,
+  TIMEOUT_MAX,
+  formatDuration,
+  parseDuration,
+  timeLeft,
+} from "../src/duration.js";
+import { about, canBanId, refusal } from "../src/hierarchy.js";
+import { buildFilter, clampCount, matches, summary, tooOld } from "../src/purge.js";
+import { DEFAULTS, SETTINGS, allowedHosts, colourOf, parse } from "../src/settings.js";
+import { Store, backupOf } from "../src/store.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const read = (name) => fs.readFileSync(path.join(here, "..", name), "utf8");
+
+let passed = 0;
+const failures = [];
+
+async function check(name, run) {
+  try {
+    await run();
+    passed += 1;
+    console.log(`  ok  ${name}`);
+  } catch (error) {
+    failures.push({ name, error });
+    console.log(`  FAIL ${name}`);
+  }
+}
+
+const temporary = () => fs.mkdtempSync(path.join(os.tmpdir(), "beadle-"));
+
+const settled = { ...DEFAULTS, automod: true };
+
+const person = (id, position) => ({ id, position });
+
+await check("lengths read the way people type them", () => {
+  assert.equal(parseDuration("10m").ms, 600_000);
+  assert.equal(parseDuration("2h").ms, 7_200_000);
+  assert.equal(parseDuration("1d").ms, 86_400_000);
+  assert.equal(parseDuration("1h30m").ms, 5_400_000);
+  assert.equal(parseDuration("3 days").ms, 259_200_000);
+  assert.equal(parseDuration("45 seconds").ms, 45_000);
+  assert.equal(parseDuration("5").ms, 300_000, "a bare number is minutes");
+  assert.equal(parseDuration("1.5h").ms, 5_400_000);
+});
+
+await check("lengths that are not lengths are refused", () => {
+  for (const input of ["", "soon", "10x", "0", "0m", "-5m", "m"]) {
+    assert.ok(parseDuration(input).error, `${JSON.stringify(input)} should not parse`);
+  }
+
+  assert.match(parseDuration("10m 5").error, /do not understand/);
+  assert.match(parseDuration("10x").error, /no unit called x/);
+});
+
+await check("a length is checked against what its action allows", () => {
+  const short = parseDuration("30s", { min: 60_000 });
+  assert.match(short.error, /shortest/);
+
+  const long = parseDuration("30d", { max: TIMEOUT_MAX });
+  assert.match(long.error, /longest/);
+  assert.match(long.error, /28d/);
+
+  assert.equal(parseDuration("20d", { max: TIMEOUT_MAX }).ms, 20 * 86_400_000);
+  assert.equal(parseDuration("300d", { max: BAN_MAX }).error, undefined, "a year is allowed for a ban");
+  assert.match(parseDuration("400d", { max: BAN_MAX }).error, /longest/);
+});
+
+await check("a length is printed back in two parts at most", () => {
+  assert.equal(formatDuration(90_000), "1m 30s");
+  assert.equal(formatDuration(3_600_000), "1h");
+  assert.equal(formatDuration(86_340_000), "23h 59m");
+  assert.equal(formatDuration(28 * 86_400_000), "28d");
+  assert.equal(formatDuration(0), "0s");
+  assert.equal(formatDuration(Number.NaN), "0s");
+  assert.equal(formatDuration(999), "1s");
+});
+
+await check("a ban that has run out reads as lifted, not as a length", () => {
+  const now = Date.now();
+  assert.equal(timeLeft(now + 60_000, now), "1m");
+  assert.equal(timeLeft(now - 1, now), null);
+  assert.equal(timeLeft(null), null);
+
+  assert.equal(durationOf({ durationMs: 60_000, expiresAt: now + 30_000 }), "30s");
+  assert.equal(durationOf({ durationMs: 60_000 }), "1m");
+  assert.equal(durationOf({}), null);
+});
+
+await check("nobody moderates themselves, the bot or the owner", () => {
+  const me = person("bot", 90);
+  const actor = person("mod", 50);
+  const base = { actor, me, ownerId: "owner" };
+
+  assert.match(refusal({ ...base, target: person("mod", 10) }), /yourself/);
+  assert.match(refusal({ ...base, target: person("bot", 10) }), /that is me/);
+  assert.match(refusal({ ...base, target: person("owner", 10) }), /owner/);
+  assert.equal(refusal({ ...base, target: person("member", 10) }), null);
+});
+
+await check("a role at or above yours is out of reach, for the bot too", () => {
+  const base = { actor: person("mod", 50), me: person("bot", 90), ownerId: "owner" };
+
+  assert.match(refusal({ ...base, target: person("x", 50) }), /not below yours/);
+  assert.match(refusal({ ...base, target: person("x", 80) }), /not below yours/);
+  assert.match(
+    refusal({ ...base, target: person("x", 90) }),
+    /not below yours|not above theirs/,
+    "equal to me is refused too",
+  );
+  assert.equal(refusal({ ...base, target: person("x", 40) }), null);
+
+  assert.match(refusal({ ...base, target: person("owner2", 1), ownerId: "owner2" }), /owner/);
+  assert.equal(
+    refusal({ ...base, actor: person("owner", 0), target: person("x", 89) }),
+    null,
+    "the owner outranks everyone, including their own role position",
+  );
+});
+
+await check("a ban on someone who left still respects the owner and me", () => {
+  assert.match(canBanId({ targetId: "bot", ownerId: "owner", meId: "bot" }), /me/);
+  assert.match(canBanId({ targetId: "owner", ownerId: "owner", meId: "bot" }), /owner/);
+  assert.equal(canBanId({ targetId: "gone", ownerId: "owner", meId: "bot" }), null);
+  assert.equal(about({ id: "x", roles: { highest: { position: 7 } } }).position, 7);
+});
+
+await check("every setting has a default and a parser that knows it", () => {
+  for (const [name, setting] of Object.entries(SETTINGS)) {
+    assert.ok(name in DEFAULTS, `${name} has no default`);
+    assert.ok(["channel", "role", "integer", "boolean", "string", "choice"].includes(setting.type), `${name} type`);
+    assert.ok(setting.description?.length > 10, `${name} needs a description`);
+
+    if (setting.type === "integer") {
+      assert.ok(DEFAULTS[name] >= setting.min && DEFAULTS[name] <= setting.max, `${name} default is in range`);
+      assert.equal(parse(name, 1_000_000).value, setting.max, `${name} clamps to its max`);
+      assert.equal(parse(name, -1_000_000).value, setting.min, `${name} clamps to its min`);
+    }
+
+    if (setting.type === "choice") {
+      assert.ok(setting.choices.includes(DEFAULTS[name]), `${name} default is one of its choices`);
+    }
+  }
+});
+
+await check("settings parse their own values", () => {
+  assert.deepEqual(parse("colour", "d4a24c"), { value: "#d4a24c" });
+  assert.match(parse("colour", "gold").error, /hex/);
+  assert.match(parse("appeal", "discord.gg/x").error, /http/);
+  assert.deepEqual(parse("appeal", "https://example.com/appeal"), { value: "https://example.com/appeal" });
+
+  assert.deepEqual(parse("linkallow", "Example.com, https://tenor.com/gifs/"), { value: "example.com,tenor.com" });
+  assert.match(parse("linkallow", "  ").error, /empty/);
+
+  assert.deepEqual(parse("warnaction", "BAN"), { value: "ban" });
+  assert.match(parse("warnaction", "explode").error, /pick one of/);
+
+  assert.deepEqual(parse("dm", false), { value: false });
+  assert.match(parse("nonsense", "x").error, /no setting/);
+
+  assert.deepEqual(parse("logs", "<#123>"), { value: "<#123>" });
+  assert.deepEqual(parse("staff", { id: "456" }), { value: "456" });
+});
+
+await check("the colour reaches an embed as a number", () => {
+  assert.equal(colourOf({ colour: "#d4a24c" }), 0xd4a24c);
+  assert.equal(colourOf({}), 0xd4a24c);
+  assert.equal(colourOf({ colour: "#ff0000" }), 0xff0000);
+  assert.deepEqual(allowedHosts({ linkallow: "a.com, b.com" }), ["a.com", "b.com"]);
+});
+
+await check("case numbers count up per server and never restart", () => {
+  const store = new Store(":memory:");
+
+  const first = store.addCase({ guildId: "g1", type: "warn", targetId: "u" });
+  const second = store.addCase({ guildId: "g1", type: "warn", targetId: "u" });
+  const other = store.addCase({ guildId: "g2", type: "ban", targetId: "u" });
+
+  assert.equal(first.number, 1);
+  assert.equal(second.number, 2);
+  assert.equal(other.number, 1, "servers count on their own");
+  assert.equal(store.case("g1", 2).type, "warn");
+  assert.equal(store.case("g1", 9), null);
+  assert.deepEqual(store.casesFor("g1").map((record) => record.number), [1, 2]);
+});
+
+await check("warnings are warn cases, and a removed one stops counting", () => {
+  const store = new Store(":memory:");
+
+  store.addCase({ guildId: "g", type: "warn", targetId: "u" });
+  store.addCase({ guildId: "g", type: "warn", targetId: "u" });
+  store.addCase({ guildId: "g", type: "note", targetId: "u" });
+  store.addCase({ guildId: "g", type: "warn", targetId: "someone else" });
+
+  assert.equal(store.warnings("g", "u").length, 2);
+  assert.equal(store.casesForUser("g", "u").length, 3, "history includes the note");
+
+  store.updateCase("g", 1, { deleted: true });
+  assert.equal(store.warnings("g", "u").length, 1);
+  assert.equal(store.counts("g").total, 4, "a removed case is still a case");
+  assert.equal(store.counts("g").byType.warn, 3);
+});
+
+await check("a restart reads back its cases and keeps counting", () => {
+  const dir = temporary();
+  const file = path.join(dir, "beadle.db");
+
+  const first = new Store(file);
+  first.updateSettings("g", { logs: "channel", warnthreshold: 5 });
+  first.addCase({ guildId: "g", type: "ban", targetId: "u", reason: "spam" });
+  first.addCase({ guildId: "g", type: "warn", targetId: "u" });
+  first.close();
+
+  const again = new Store(file);
+  assert.equal(again.settings("g").logs, "channel");
+  assert.equal(again.settings("g").warnthreshold, 5);
+  assert.equal(again.case("g", 1).reason, "spam");
+  assert.equal(again.addCase({ guildId: "g", type: "kick", targetId: "u" }).number, 3);
+
+  again.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await check("each write leaves the one before it as a backup", () => {
+  const dir = temporary();
+  const file = path.join(dir, "beadle.db");
+
+  const first = new Store(file);
+  first.updateSettings("g", { logs: "one" });
+  first.close();
+  assert.equal(fs.existsSync(backupOf(file)), false, "nothing to back up on the first write");
+
+  const second = new Store(file);
+  second.updateSettings("g", { logs: "two" });
+  second.close();
+
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).guilds.g.logs, "two");
+  assert.equal(JSON.parse(fs.readFileSync(backupOf(file), "utf8")).guilds.g.logs, "one");
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await check("a corrupt file stops the bot instead of starting empty", () => {
+  const dir = temporary();
+  const broken = path.join(dir, "beadle.db");
+  fs.writeFileSync(broken, "{ this is not json");
+
+  assert.throws(() => new Store(broken), /not valid json/);
+  assert.equal(fs.readFileSync(broken, "utf8"), "{ this is not json", "the file is left alone");
+
+  const wrong = path.join(dir, "wrong.db");
+  fs.writeFileSync(wrong, "[]");
+  assert.throws(() => new Store(wrong), /does not look like a beadle database/);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await check("a missing file is a fresh start, nested folders included", () => {
+  const dir = temporary();
+  const store = new Store(path.join(dir, "nested", "beadle.db"));
+
+  assert.equal(store.counts("g").total, 0);
+  store.updateSettings("g", { logs: "x" });
+  assert.equal(store.close(), true);
+  assert.ok(fs.existsSync(path.join(dir, "nested", "beadle.db")));
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await check("the env decides whether automod starts on", () => {
+  assert.equal(new Store(":memory:").settings("g").automod, true);
+  assert.equal(new Store(":memory:", { automod: false }).settings("g").automod, false);
+
+  const store = new Store(":memory:", { automod: false });
+  store.updateSettings("g", { automod: true });
+  assert.equal(store.settings("g").automod, true, "/config still wins");
+});
+
+await check("only a ban with a future end is waiting to be lifted", () => {
+  const store = new Store(":memory:");
+  const now = 1_000_000;
+
+  store.addCase({ guildId: "g", type: "ban", targetId: "a", expiresAt: now + 60_000 });
+  store.addCase({ guildId: "g", type: "ban", targetId: "b", expiresAt: now - 60_000 });
+  store.addCase({ guildId: "g", type: "ban", targetId: "c" });
+  store.addCase({ guildId: "g", type: "warn", targetId: "d", expiresAt: now - 1 });
+
+  assert.equal(store.activeBans("g").length, 2, "a permanent ban has no end date to wait for");
+  assert.deepEqual(store.dueBans(now).map((record) => record.targetId), ["b"]);
+
+  store.updateCase("g", 2, { expired: true });
+  assert.deepEqual(store.dueBans(now), [], "a ban already lifted is not lifted again");
+
+  store.updateCase("g", 1, { deleted: true });
+  assert.equal(store.activeBans("g").length, 0, "a struck case is not acted on");
+});
+
+await check("escalation only fires at the line, and only when it is on", () => {
+  assert.equal(escalationAction({ active: 1, threshold: 3, action: "timeout" }), null);
+  assert.equal(escalationAction({ active: 3, threshold: 3, action: "timeout" }), "timeout");
+  assert.equal(escalationAction({ active: 9, threshold: 3, action: "ban" }), "ban");
+  assert.equal(escalationAction({ active: 9, threshold: 0, action: "ban" }), null);
+  assert.equal(escalationAction({ active: 9, threshold: 3, action: "none" }), null);
+  assert.equal(escalationAction({ active: 9, threshold: Number.NaN, action: "ban" }), null);
+});
+
+await check("a case reads the same everywhere it is shown", () => {
+  const record = {
+    number: 12,
+    type: "ban",
+    targetId: "111",
+    targetTag: "spammer#0001",
+    actorId: "222",
+    actorTag: "mod#0002",
+    reason: "posted invites",
+    durationMs: 86_400_000,
+    at: Date.UTC(2026, 0, 2, 3, 4, 5),
+  };
+
+  assert.equal(labelOf("ban"), "Ban");
+  assert.equal(labelOf("nonsense"), "Case");
+
+  const lines = historyLines([record], 5);
+  assert.match(lines, /#0012/);
+  assert.match(lines, /2026-01-02/);
+  assert.match(lines, /1d/);
+  assert.doesNotMatch(lines, /removed/);
+  assert.match(historyLines([{ ...record, deleted: true }]), /removed/);
+  assert.equal(historyLines([]), "Nothing on record.");
+
+  const embed = buildEmbed(record, { guildName: "Guild" }).toJSON();
+  assert.equal(embed.title, "Ban · case 12");
+  assert.equal(embed.description, "posted invites");
+  assert.equal(embed.color, 0xed4245);
+  assert.match(embed.footer.text, /Guild/);
+  assert.ok(embed.fields.some((field) => field.name === "Member" && field.value.includes("111")));
+});
+
+await check("the message someone gets names the action and the case", () => {
+  const record = {
+    number: 4,
+    type: "timeout",
+    guildName: "Guild",
+    reason: "cool off",
+    durationMs: 600_000,
+    expiresAt: Date.now() + 600_000,
+  };
+
+  const body = dmBody(record, { appeal: "https://example.com/appeal" });
+  assert.match(body, /muted in \*\*Guild\*\*/);
+  assert.match(body, /10m/);
+  assert.match(body, /cool off/);
+  assert.match(body, /https:\/\/example\.com\/appeal/);
+  assert.match(body, /Case 4/);
+
+  assert.match(dmBody({ ...record, type: "ban", expiresAt: null }, {}), /does not lift/);
+  assert.match(dmBody({ ...record, type: "kick" }, {}), /removed from/);
+  assert.doesNotMatch(dmBody({ ...record, type: "kick" }, {}), /appeal/, "no link unless one is set");
+});
+
+await check("purge counts are clamped to what Discord will take", () => {
+  assert.equal(clampCount(1), 1);
+  assert.equal(clampCount(0), 1);
+  assert.equal(clampCount(-10), 1);
+  assert.equal(clampCount(50), 50);
+  assert.equal(clampCount(999), 999);
+  assert.equal(clampCount(5_000), 1_000);
+  assert.equal(clampCount("words"), 1);
+  assert.equal(clampCount(3.6), 4);
+});
+
+await check("a purge filter picks the right messages", () => {
+  const filter = buildFilter({ userId: "111", contains: "  SPAM  " });
+  assert.equal(filter.contains, "spam", "the text is trimmed and lowered");
+
+  const message = (id, bot, content) => ({ author: { id, bot }, content });
+
+  assert.equal(matches(message("111", false, "buy spam now"), filter), true);
+  assert.equal(matches(message("111", false, "hello"), filter), false);
+  assert.equal(matches(message("222", false, "spam"), filter), false);
+
+  const bots = buildFilter({ bots: true });
+  assert.equal(matches(message("1", true, "x"), bots), true);
+  assert.equal(matches(message("1", false, "x"), bots), false);
+
+  const people = buildFilter({ bots: false });
+  assert.equal(matches(message("1", true, "x"), people), false);
+
+  const everything = buildFilter();
+  assert.equal(everything.bots, null, "with no choice, bots are left alone either way");
+  assert.equal(matches(message("1", true, "x"), everything), true);
+});
+
+await check("messages older than two weeks are left for Discord to age out", () => {
+  const now = Date.parse("2026-06-01T00:00:00Z");
+  assert.equal(tooOld({ createdTimestamp: now - 15 * 86_400_000 }, now), true);
+  assert.equal(tooOld({ createdTimestamp: now - 13 * 86_400_000 }, now), false);
+  assert.equal(tooOld({ createdTimestamp: Number.NaN }, now), false);
+});
+
+await check("the purge summary says what it did", () => {
+  assert.match(summary(1, buildFilter({ userId: "1" })), /\*\*1\*\* message from <@1>/);
+  assert.match(summary(3, buildFilter({ userId: "1" })), /3\*\* messages/);
+  assert.match(summary(3, buildFilter({ contains: "spam" })), /containing `spam`/);
+  assert.match(summary(3, buildFilter({ bots: true })), /from bots only/);
+  assert.match(summary(3, buildFilter({ bots: false })), /from people only/);
+});
+
+await check("invites are caught in the shapes Discord uses", () => {
+  assert.equal(hasInvite("join discord.gg/abc123"), true);
+  assert.equal(hasInvite("https://discord.com/invite/xyz"), true);
+  assert.equal(hasInvite("discordapp.com/invite/xyz"), true);
+  assert.equal(hasInvite("discord.gg"), false);
+  assert.equal(hasInvite("join my server"), false);
+});
+
+await check("the link filter only stops links that are not allowed", () => {
+  const allowed = ["tenor.com", "giphy.com"];
+
+  assert.equal(hasDisallowedLink("look https://tenor.com/view/x", allowed), false);
+  assert.equal(hasDisallowedLink("look https://cdn.tenor.com/x", allowed), false, "subdomains count");
+  assert.equal(hasDisallowedLink("look https://example.com/x", allowed), true);
+  assert.equal(hasDisallowedLink("look https://nottenor.com/x", allowed), true);
+  assert.equal(hasDisallowedLink("nothing here", allowed), false);
+
+  assert.deepEqual(hostsIn("a https://www.Example.com/x and https://b.test/y"), ["example.com", "b.test"]);
+  assert.equal(hasDisallowedLink("https://", []), false, "a bare scheme is not a link");
+});
+
+await check("emojis, capitals and repeats are counted, not guessed", () => {
+  assert.equal(countEmojis("hi 😀😀"), 2);
+  assert.equal(countEmojis("hi <:wave:123> <a:spin:456>"), 2);
+  assert.equal(countEmojis("hi <:wave:123> 😀"), 2);
+  assert.equal(countEmojis("nothing"), 0);
+
+  assert.equal(capsRatio("short"), 0, "a short message is never shouting");
+  assert.equal(capsRatio("THIS IS ALL SHOUTING"), 1);
+  assert.ok(capsRatio("HELLO there WORLD") > 0.4 && capsRatio("HELLO there WORLD") < 1);
+  assert.equal(capsRatio("lower case words here"), 0);
+
+  const history = [{ content: "same" }, { content: "Same " }];
+  assert.equal(repeated(history, "same"), true);
+  assert.equal(repeated([{ content: "same" }], "same"), false);
+  assert.equal(repeated([{ content: "a" }, { content: "b" }], "a"), false);
+  assert.equal(repeated(history, "   "), false);
+});
+
+await check("automod picks one reason, in a fixed order", () => {
+  const settings = { ...settled };
+
+  assert.deepEqual(inspect({ content: "discord.gg/abc", settings }), {
+    filter: "invites",
+    reason: "posted a server invite",
+  });
+
+  assert.equal(inspect({ content: "hello there", settings }), null);
+  assert.equal(inspect({ content: "hello", settings: { ...settled, automod: false } }), null, "off means off");
+  assert.equal(inspect({ content: "hello", settings: { ...settled, invites: false } })?.filter, undefined);
+
+  const inviteAndCaps = inspect({ content: "DISCORD.GG/ABC", settings: { ...settled, caps: 10 } });
+  assert.equal(inviteAndCaps.filter, "invites", "the first filter that matches wins");
+});
+
+await check("each automod filter can be switched off on its own", () => {
+  assert.equal(inspect({ content: "https://example.com", settings: { ...settled, links: true } })?.filter, "links");
+  assert.equal(
+    inspect({ content: "https://example.com", settings: { ...settled, links: true, linkallow: "example.com" } }),
+    null,
+  );
+
+  const many = { mentions: { users: { size: 7 }, roles: { size: 0 } } };
+  assert.equal(inspect({ content: "hi", message: many, settings: { ...settled, mentions: 6 } })?.filter, "mentions");
+  assert.equal(inspect({ content: "hi", message: many, settings: { ...settled, mentions: 0 } }), null);
+  assert.equal(inspect({ content: "hi", message: many, settings: { ...settled, mentions: 10 } }), null);
+
+  const loud = "THIS IS A VERY LOUD MESSAGE";
+  assert.equal(inspect({ content: loud, settings: { ...settled, caps: 50 } })?.filter, "caps");
+  assert.equal(inspect({ content: loud, settings: { ...settled, caps: 0 } }), null);
+
+  const emojis = "😀".repeat(11);
+  assert.equal(inspect({ content: emojis, settings: { ...settled, emojis: 10 } })?.filter, "emojis");
+  assert.equal(inspect({ content: emojis, settings: { ...settled, emojis: 0 } }), null);
+});
+
+await check("spam is counted inside its window, not forever", () => {
+  const now = 1_000_000;
+  const settings = { ...settled, spam: 4, spamwindow: 5 };
+  const history = [
+    { at: now - 1_000, content: "a" },
+    { at: now - 2_000, content: "b" },
+    { at: now - 3_000, content: "c" },
+  ];
+
+  assert.equal(inspect({ content: "d", history, settings, now })?.filter, "spam");
+
+  const stale = history.map((entry) => ({ ...entry, at: entry.at - 60_000 }));
+  assert.equal(inspect({ content: "d", history: stale, settings, now }), null);
+
+  assert.equal(inspect({ content: "d", history, settings: { ...settled, spam: 0 }, now }), null);
+  assert.equal(
+    inspect({ content: "d", history, settings: { ...settled, spam: 10 }, now }),
+    null,
+    "under the count is not spam",
+  );
+});
+
+await check("repeats need three in a row, not two", () => {
+  const now = 1_000_000;
+  const settings = { ...settled, caps: 0, spam: 0 };
+  const pair = [
+    { at: now - 1_000, content: "buy now" },
+    { at: now - 500, content: "buy now" },
+  ];
+
+  assert.equal(inspect({ content: "buy now", history: pair, settings, now })?.filter, "duplicates");
+  assert.equal(inspect({ content: "buy now", history: pair.slice(0, 1), settings, now }), null);
+  assert.equal(
+    inspect({ content: "buy now", history: pair, settings: { ...settings, duplicates: false }, now }),
+    null,
+  );
+});
+
+await check("the recorder hands back what was said before, not what is being said", () => {
+  const recorder = new Recorder({ window: 10_000, size: 3 });
+  const now = 1_000_000;
+
+  assert.deepEqual(recorder.remember("g", "u", "one", now), []);
+  const history = recorder.remember("g", "u", "two", now + 1);
+  assert.deepEqual(history.map((entry) => entry.content), ["one"]);
+
+  recorder.remember("g", "u", "three", now + 2);
+  const kept = recorder.remember("g", "u", "four", now + 3);
+  assert.equal(kept.length, 2, "the cap counts the message being checked too");
+  assert.deepEqual(kept.map((entry) => entry.content), ["two", "three"]);
+
+  assert.deepEqual(recorder.remember("g", "u", "later", now + 60_000), [], "the old window is gone");
+  recorder.forget("g", "u");
+  assert.deepEqual(recorder.remember("g", "u", "new", now + 61_000), []);
+});
+
+await check("the doctor says what is missing and what is fine", () => {
+  const rows = diagnose({ settings: { ...DEFAULTS, logs: null, staff: null, appeal: null } });
+  const byLabel = Object.fromEntries(rows.map((row) => [row.label, row]));
+
+  assert.equal(byLabel["log channel"].ok, false);
+  assert.equal(byLabel["staff role"].ok, true, "no staff role is a choice, not a fault");
+  assert.equal(byLabel["warning escalation"].ok, true);
+  assert.match(renderDiagnosis(rows), /things? to fix/);
+
+  const healthy = diagnose({
+    settings: { ...DEFAULTS, logs: "c", staff: "r", appeal: "https://example.com" },
+  });
+  assert.equal(healthy.every((row) => row.ok === true), true);
+  assert.match(renderDiagnosis(healthy), /Everything checks out/);
+});
+
+await check("a deleted channel or role is named as gone", () => {
+  const rows = diagnose({
+    settings: { ...DEFAULTS, logs: "gone", staff: "gone", appeal: null },
+    hasChannel: () => false,
+    hasRole: () => false,
+  });
+  const byLabel = Object.fromEntries(rows.map((row) => [row.label, row]));
+
+  assert.match(byLabel["log channel"].detail, /gone/);
+  assert.match(byLabel["staff role"].detail, /gone/);
+  assert.equal(byLabel["log channel"].ok, false);
+});
+
+await check("the doctor checks the bot's own permissions and intents", () => {
+  const rows = diagnose({
+    settings: { ...DEFAULTS, logs: "c", appeal: "https://example.com" },
+    bot: { can: () => false, contentIntent: false },
+  });
+  const byLabel = Object.fromEntries(rows.map((row) => [row.label, row]));
+
+  assert.equal(byLabel["bot can ban"].ok, false);
+  assert.equal(byLabel["bot sees message content"].ok, false);
+  assert.match(byLabel["bot sees message content"].detail, /Message Content/);
+  assert.match(renderDiagnosis(rows), /things? to fix/);
+
+  const unknown = diagnose({ settings: { ...DEFAULTS, logs: "c", appeal: "https://example.com" } });
+  assert.equal(
+    unknown.some((row) => row.label.startsWith("bot ")),
+    false,
+    "with no bot context it says nothing",
+  );
+  assert.equal(
+    diagnose({ settings: { ...DEFAULTS, logs: "c" }, bot: { can: () => true, contentIntent: true } })
+      .every((row) => row.ok === true),
+    true,
+  );
+});
+
+await check("the environment defaults are the ones .env.example lists", () => {
+  const settings = config({});
+  assert.equal(settings.dbFile, "data/beadle.db");
+  assert.equal(settings.automod, true);
+  assert.equal(settings.sweepSeconds, 30);
+  assert.equal(settings.guildId, null);
+
+  assert.equal(config({ AUTOMOD_DEFAULT: "off" }).automod, false);
+  assert.equal(config({ AUTOMOD_DEFAULT: "yes" }).automod, true);
+  assert.equal(config({ AUTOMOD_DEFAULT: "nonsense" }).automod, true, "nonsense falls back");
+  assert.equal(config({ SWEEP_INTERVAL: "1" }).sweepSeconds, 5);
+  assert.equal(config({ SWEEP_INTERVAL: "words" }).sweepSeconds, 30);
+
+  assert.deepEqual(problems(config({})), ["DISCORD_TOKEN", "CLIENT_ID"]);
+  assert.deepEqual(problems(config({ DISCORD_TOKEN: "t", CLIENT_ID: "c" })), []);
+});
+
+await check("every command is named, described and unique", () => {
+  const names = commands.map((command) => command.name);
+  assert.equal(new Set(names).size, names.length, "two commands with one name is a 400 from Discord");
+  assert.deepEqual([...names].sort(), [
+    "about",
+    "ban",
+    "case",
+    "config",
+    "deletecase",
+    "delwarn",
+    "doctor",
+    "history",
+    "kick",
+    "lock",
+    "modstats",
+    "nick",
+    "note",
+    "purge",
+    "reason",
+    "role",
+    "slowmode",
+    "softban",
+    "timeout",
+    "unban",
+    "unlock",
+    "untimeout",
+    "warn",
+    "warnings",
+  ]);
+
+  for (const command of commands) {
+    assert.ok(command.description?.length > 3, `${command.name} needs a description`);
+    assert.ok(handlers[command.name], `${command.name} has no handler`);
+  }
+
+  for (const [name, handler] of Object.entries(handlers)) {
+    if (["writeCase", "announce", "tell"].includes(name)) continue;
+    assert.ok(typeof handler === "function", `${name} handler`);
+    assert.ok(names.includes(name), `${name} has a handler but no command`);
+  }
+});
+
+await check("the risky commands are staff only, and config is admin only", () => {
+  const moderate = String(PermissionFlagsBits.ModerateMembers);
+  const manage = String(PermissionFlagsBits.ManageGuild);
+
+  for (const command of commands) {
+    if (command.name === "config" || command.name === "doctor") {
+      assert.equal(command.default_member_permissions, manage, `${command.name} is admin only`);
+      continue;
+    }
+
+    if (command.name === "about") {
+      assert.equal(command.default_member_permissions, undefined, "about is for everyone");
+      continue;
+    }
+
+    assert.equal(command.default_member_permissions, moderate, `${command.name} is staff only`);
+  }
+});
+
+await check("every setting has a /config subcommand that matches its type", () => {
+  const settings = commands.find((command) => command.name === "config");
+  assert.deepEqual(settings.options.map((option) => option.name), Object.keys(SETTINGS));
+
+  for (const [name, setting] of Object.entries(SETTINGS)) {
+    const option = settings.options.find((entry) => entry.name === name).options[0];
+    assert.ok(!option.required, `${name} can be left out`);
+
+    const expected = {
+      channel: 7,
+      role: 8,
+      boolean: 5,
+      integer: 4,
+      string: 3,
+      choice: 3,
+    }[setting.type];
+
+    assert.equal(option.type, expected, `${name} has the wrong option type`);
+
+    if (setting.type === "integer") {
+      assert.equal(option.min_value, setting.min, `${name} min`);
+      assert.equal(option.max_value, setting.max, `${name} max`);
+    }
+
+    if (setting.type === "string") assert.equal(option.max_length, setting.max, `${name} length`);
+
+    if (setting.type === "choice") {
+      assert.deepEqual(option.choices.map((choice) => choice.value), setting.choices);
+    }
+  }
+});
+
+await check("the options a moderator actually types are optional or required on purpose", () => {
+  const ban = commands.find((command) => command.name === "ban");
+  const byName = Object.fromEntries(ban.options.map((option) => [option.name, option]));
+
+  assert.equal(byName.user.required, true);
+  assert.equal(byName.reason.required, false, "a reason is nice, not mandatory");
+  assert.equal(byName.duration.required, false, "no duration is a permanent ban");
+  assert.deepEqual(byName.delete.choices.map((choice) => choice.value), [0, 3_600, 21_600, 86_400, 259_200, 604_800]);
+
+  const timeout = commands.find((command) => command.name === "timeout");
+  assert.equal(timeout.options.find((option) => option.name === "duration").required, true);
+
+  const purge = commands.find((command) => command.name === "purge");
+  const count = purge.options.find((option) => option.name === "count");
+  assert.equal(count.required, true);
+  assert.equal(count.max_value, 500, "the count is capped at what the collector will take");
+
+  const role = commands.find((command) => command.name === "role");
+  assert.deepEqual(role.options.map((option) => option.name), ["add", "remove"]);
+});
+
+await check("the source files carry no comments", () => {
+  const files = [
+    "index.js",
+    "src/automod.js",
+    "src/bot.js",
+    "src/cases.js",
+    "src/commands.js",
+    "src/config.js",
+    "src/doctor.js",
+    "src/duration.js",
+    "src/hierarchy.js",
+    "src/logger.js",
+    "src/purge.js",
+    "src/settings.js",
+    "src/store.js",
+    "scripts/check.js",
+    "scripts/deploy.js",
+  ];
+
+  for (const file of files) {
+    const source = read(file);
+    assert.doesNotMatch(source, /^\s*(?:\/\/|\/\*)/m, `${file} has a comment`);
+    assert.doesNotMatch(source, /\s\/\/\s/m, `${file} has a trailing comment`);
+  }
+});
+
+await check("the README documents every command and setting", () => {
+  const readme = read("README.md");
+
+  for (const command of commands) {
+    assert.match(readme, new RegExp("`/" + command.name), `README never mentions /${command.name}`);
+  }
+
+  for (const name of Object.keys(SETTINGS)) {
+    assert.match(readme, new RegExp("`" + name + "`"), `README never mentions ${name}`);
+  }
+
+  assert.match(readme, /npm run check/);
+  assert.match(readme, /github\.com\/izzv\/beadle/);
+});
+
+await check("the docker build cannot copy secrets or runtime files", () => {
+  const ignored = read(".dockerignore").split("\n").map((line) => line.trim());
+  for (const entry of [".env", "node_modules", "data", ".git"]) {
+    assert.ok(ignored.includes(entry), `.dockerignore is missing ${entry}`);
+  }
+
+  const dockerfile = read("Dockerfile");
+  assert.match(dockerfile, /npm ci --omit=dev/);
+  assert.match(dockerfile, /VOLUME \["\/app\/data"\]/);
+});
+
+await check(".env.example documents every variable the code reads", () => {
+  const example = read(".env.example");
+  for (const key of ["DISCORD_TOKEN", "CLIENT_ID", "GUILD_ID", "DB_FILE", "AUTOMOD_DEFAULT", "SWEEP_INTERVAL"]) {
+    assert.match(example, new RegExp(`^${key}=`, "m"), `${key} is missing from .env.example`);
+  }
+});
+
+await check("a start names the variable that is missing", async () => {
+  const keys = ["DISCORD_TOKEN", "CLIENT_ID"];
+  const before = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+
+  const lines = [];
+  const write = process.stderr.write;
+  process.stderr.write = (chunk, ...rest) => {
+    lines.push(String(chunk));
+    return write.call(process.stderr, chunk, ...rest);
+  };
+
+  for (const key of keys) delete process.env[key];
+
+  try {
+    assert.equal(await start(), 1, "start() tells index.js it failed");
+    assert.match(lines.join(""), /DISCORD_TOKEN, CLIENT_ID/);
+    assert.match(lines.join(""), /copy \.env\.example to \.env/);
+  } finally {
+    process.stderr.write = write;
+    for (const key of keys) {
+      if (before[key] === undefined) delete process.env[key];
+      else process.env[key] = before[key];
+    }
+  }
+});
+
+await check("a corrupt file stops the bot before it talks to Discord", async () => {
+  const dir = temporary();
+  const file = path.join(dir, "beadle.db");
+  fs.writeFileSync(file, "{ this is not json");
+
+  const keys = ["DISCORD_TOKEN", "CLIENT_ID", "DB_FILE"];
+  const before = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const lines = [];
+  const write = process.stderr.write;
+
+  process.env.DISCORD_TOKEN = "test-token";
+  process.env.CLIENT_ID = "123456789";
+  process.env.DB_FILE = file;
+  process.stderr.write = (chunk, ...rest) => {
+    lines.push(String(chunk));
+    return write.call(process.stderr, chunk, ...rest);
+  };
+
+  try {
+    assert.equal(await start(), 1);
+    assert.match(lines.join(""), /not valid json/);
+    assert.equal(fs.readFileSync(file, "utf8"), "{ this is not json", "and leaves the file alone");
+  } finally {
+    process.stderr.write = write;
+    for (const key of keys) {
+      if (before[key] === undefined) delete process.env[key];
+      else process.env[key] = before[key];
+    }
+  }
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+if (failures.length) {
+  console.log("");
+  for (const { name, error } of failures) {
+    console.log(`FAILED ${name}`);
+    console.log(`  ${error?.message ?? error}`);
+  }
+  console.log("");
+  console.log(`${passed} passed, ${failures.length} failed`);
+  process.exit(1);
+}
+
+console.log("");
+console.log(`${passed} checks passed`);

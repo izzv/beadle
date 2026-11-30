@@ -1,0 +1,105 @@
+import { allowedHosts } from "./settings.js";
+
+export function diagnose({
+  settings,
+  hasChannel = () => true,
+  hasRole = () => true,
+  bot = null,
+}) {
+  const rows = [];
+
+  const add = (label, ok, detail) => rows.push({ label, ok, detail });
+
+  add(
+    "log channel",
+    Boolean(settings.logs) && hasChannel(settings.logs),
+    settings.logs
+      ? hasChannel(settings.logs)
+        ? `<#${settings.logs}>`
+        : `<#${settings.logs}> is gone`
+      : "not set, so nothing is recorded anywhere but this file",
+  );
+
+  add(
+    "staff role",
+    !settings.staff || hasRole(settings.staff),
+    settings.staff
+      ? hasRole(settings.staff)
+        ? `<@&${settings.staff}>`
+        : "<@&{}> is gone".replace("{}", settings.staff)
+      : "not set, only people with Discord's own permissions can moderate",
+  );
+
+  const escalation =
+    settings.warnthreshold > 0 && settings.warnaction !== "none"
+      ? `${settings.warnthreshold} warnings then ${settings.warnaction}`
+      : "off";
+
+  add("warning escalation", settings.warnthreshold > 0, escalation);
+  add("automod", Boolean(settings.automod), settings.automod ? "on" : "off");
+
+  const filters = [];
+  if (settings.invites) filters.push("invites");
+  if (settings.links) filters.push(`links except ${allowedHosts(settings).join(", ") || "nothing"}`);
+  if (settings.spam > 0) filters.push(`${settings.spam} msgs / ${settings.spamwindow}s`);
+  if (settings.mentions > 0) filters.push(`${settings.mentions} mentions`);
+  if (settings.caps > 0) filters.push(`${settings.caps}% caps`);
+  if (settings.emojis > 0) filters.push(`${settings.emojis} emojis`);
+  if (settings.duplicates) filters.push("repeats");
+
+  add("filters", settings.automod ? filters.length > 0 : true, filters.join(", ") || "none");
+
+  add(
+    "appeal link",
+    true,
+    settings.appeal ?? "not set, the message people get does not say where to appeal",
+  );
+
+  add(
+    "raid guard",
+    !settings.raid || settings.minage > 0,
+    settings.raid ? `accounts younger than ${settings.minage} days are kicked` : "off",
+  );
+
+  if (bot) {
+    const wants = [
+      ["bot can ban", "BanMembers"],
+      ["bot can kick", "KickMembers"],
+      ["bot can time out", "ModerateMembers"],
+      ["bot can delete messages", "ManageMessages"],
+      ["bot can lock channels", "ManageChannels"],
+    ];
+
+    for (const [label, permission] of wants) {
+      add(label, bot.can?.(permission) ?? undefined, bot.can?.(permission) ? "yes" : `missing ${permission}`);
+    }
+
+    add(
+      "bot sees message content",
+      bot.contentIntent,
+      bot.contentIntent
+        ? "on"
+        : "off, so the automod filters cannot read anything. Turn on Message Content in the developer portal",
+    );
+  }
+
+  return rows;
+}
+
+export function renderDiagnosis(rows) {
+  const broken = rows.filter((row) => row.ok === false);
+  const unknown = rows.filter((row) => row.ok === undefined);
+
+  const line = (row) => {
+    const mark = row.ok === false ? "✗" : row.ok === undefined ? "?" : "✓";
+    return `${mark} **${row.label}** ${row.detail ? `— ${row.detail}` : ""}`.trimEnd();
+  };
+
+  const head = broken.length
+    ? `${broken.length} thing${broken.length === 1 ? "" : "s"} to fix`
+    : unknown.length
+      ? `${unknown.length} thing${unknown.length === 1 ? "" : "s"} I could not check`
+      : "Everything checks out";
+
+  return [`**${head}**`, ...rows.map(line)].join("\n");
+}

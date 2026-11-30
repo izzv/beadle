@@ -1,0 +1,22 @@
+{
+  "name": "beadle",
+  "version": "1.0.0",
+  "description": "A moderation bot that keeps its own records, in one json file, with no dashboard.",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "deploy": "node scripts/deploy.js",
+    "check": "node scripts/check.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.16.3",
+    "dotenv": "^16.4.5"
+  },
+  "license": "MIT"
+}

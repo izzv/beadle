@@ -25,6 +25,7 @@
 - [Settings](#settings)
 - [Automod](#automod)
 - [Anti-nuke](#anti-nuke)
+- [Raid guard](#raid-guard)
 - [How it works](#how-it-works)
 - [What it does not do](#what-it-does-not-do)
 - [Docker](#docker)
@@ -55,7 +56,8 @@ per-server subscription.
   `unban` case for it, so the record stays honest.
 - **Warnings that escalate.** Set a threshold and an action; the warning that
   reaches it applies the timeout, kick or ban, and the warnings it used are
-  marked spent so it does not happen twice.
+  marked spent so it does not happen twice. Warnings older than `warndecay`
+  days stop counting, so three mistakes over three years is not a kick.
 - **Hierarchy that holds.** Nobody moderates themselves, the owner or the bot,
   and a role at or above someone's highest is out of reach for them and for
   beadle. It refuses before Discord has to.
@@ -66,19 +68,23 @@ per-server subscription.
   expiries.
 - **Automod with an off switch per filter.** Invites, links, mention floods,
   spam windows, repeats, caps and emoji floods. Each is a setting, and the whole
-  layer has its own master switch.
+  layer has its own master switch. Channels and roles you exempt are never
+  filtered, so `#memes` can have its links.
 - **A raid guard.** Turn it on and accounts younger than you allow are kicked on
-  arrival, with the reason logged.
-- **Anti-nuke.** Deleting channels or roles, or banning people, in bulk costs the
-  actor every role they have, and puts a case in the log channel, or a DM to the
-  owner when there is none. Beadle is not fooled by a compromised admin account,
-  and a role you trust is never counted.
+  arrival, with the reason logged. Turn on `raidauto` and it comes on by itself
+  when a burst of accounts joins, for thirty minutes at a time.
+- **Anti-nuke.** Deleting channels or roles, banning people or handing out
+  dangerous permissions in bulk costs the actor every role they have, and puts a
+  case in the log channel, or a DM to the owner when there is none. Beadle is not
+  fooled by a compromised admin account, and a role you trust is never counted.
+  The counts survive a restart.
 - **Escalation from automod.** Five removed messages in an hour is a ten minute
   timeout, automatically, with its own case.
 - **`/doctor`.** One reply listing the log channel, roles, filters, appeal link,
   bot permissions and the message content intent, saying which are missing.
 - **One json file.** `data/beadle.db` is json, named that way because that is
-  what everyone looks for.
+  what everyone looks for. A dated copy is kept in `data/backups` each day the
+  bot starts, and `/export` hands you the cases whenever you want them.
 
 ## Getting started
 
@@ -153,7 +159,9 @@ Administrator, but it does need the two intents above.
 | `/role add\|remove user role` | give or take a role | staff |
 | `/nick user [name]` | change or clear a nickname | staff |
 | `/modstats [user]` | how many cases someone has taken | staff |
-| `/config setting [value]` | everything in the table below | Manage Server |
+| `/config setting [value]` | everything in the table below except the filters | Manage Server |
+| `/automod setting [value]` | the filters, and the channels and roles they skip | Manage Server |
+| `/export [format]` | download this server's cases as `json` or `csv` | Manage Server |
 | `/doctor` | says what is missing or broken in the setup | Manage Server |
 | `/help` | every command, and the prefix in this server | everyone |
 | `/about` | version, uptime, source link | everyone |
@@ -207,7 +215,9 @@ to three characters and refuses anything with a space in it.
 
 ## Settings
 
-All of these are `/config`, and all of them are per server.
+All of these are per server. The automod ones from `automod` down to
+`exemptroles` are `/automod`; everything else is `/config`. Both work as a
+prefix command too, like `?automod links off`.
 
 | setting | default | what it does |
 | --- | --- | --- |
@@ -227,18 +237,26 @@ All of these are `/config`, and all of them are per server.
 | `caps` | `70` | percentage of capitals that counts as shouting, 0 is off |
 | `emojis` | `10` | emojis in one message before it is removed, 0 is off |
 | `duplicates` | on | the same message three times in a row |
+| `exemptchannels` | none | channels automod never looks at |
+| `exemptroles` | none | roles automod never looks at |
 | `warnthreshold` | `3` | warnings that trigger the action below, 0 is off |
 | `warnaction` | `timeout` | `timeout`, `kick`, `ban` or `none` |
 | `warntimeout` | `60` | minutes the timeout lasts when warnings reach the line |
+| `warndecay` | `30` | days a warning counts toward that line, 0 keeps them forever |
 | `antinuke` | on | watch the audit log for someone deleting or banning in bulk |
 | `nukethreshold` | `5` | destructive actions that trip it, 0 is off |
 | `nukewindow` | `60` | seconds those actions are counted over |
 | `trusted` | none | a role anti-nuke never counts, for your cleanup crew |
 | `raid` | off | kick accounts younger than `minage` on arrival |
+| `raidauto` | off | turn the raid guard on by itself when a burst of accounts joins |
+| `raidjoins` | `8` | joins inside the window that count as a raid |
+| `raidwindow` | `20` | seconds those joins are counted over |
 | `minage` | `7` | days an account needs while raid mode is on |
 
 `/config` with no value clears a channel, role or text setting, and shows the
-error for a number or a switch.
+error for a number or a switch. The two exemption lists take mentions or ids:
+`/automod exemptchannels #memes #bot-spam` replaces the list, and
+`/automod exemptchannels` on its own clears it.
 
 ## Automod
 
@@ -250,6 +268,11 @@ which is the more useful reason to read later.
 Removals are cases of type `automod`, posted to the log channel with the filter
 and what it saw (`12 emojis in one message`). People with Manage Messages, and
 the staff role, are never filtered. Bots are never filtered either.
+
+`exemptchannels` and `exemptroles` are the per-server version of that. A channel
+on the list skips every filter, and so does anyone with a role on the list. That
+is how `#memes` keeps its links and how your event host posts their invite
+without a case, without handing them Manage Messages.
 
 Five removals for the same person inside an hour applies a ten minute timeout
 with its own case. That number is deliberate and not a setting: it is high
@@ -265,7 +288,10 @@ Somebody with a moderator role can delete a server in under a minute. Anti-nuke
 is the answer to that: beadle reads the audit log, counts deleted channels,
 deleted roles and bans per person, and when one person passes
 `nukethreshold` inside `nukewindow` seconds, they lose every role and the log
-channel gets a case that says what they did.
+channel gets a case that says what they did. Granting `Administrator`,
+`Manage Guild`, `Manage Roles`, `Manage Channels`, `Ban Members` or
+`Manage Webhooks` to a role counts the same way, because that is how a stolen
+account takes a server without deleting anything.
 
 ```
 /config antinuke on          (the default)
@@ -290,10 +316,43 @@ Worth knowing before you rely on it:
 - Stripping roles is the response on purpose: it is the one punishment that
   leaves the person in the server, so a false positive during a busy raid costs
   a role list, not an account.
-- Counts live in memory. A restart in the middle of a raid starts counting from
-  zero again, though the cases are already on disk.
+- Counts are written to the same json file as the cases, so a restart in the
+  middle of a raid picks up where it left off instead of starting from zero.
+  Anything older than the window is dropped on the way in.
+- A permission grant is one count, not an instant strip. One role edit will not
+  reach a threshold of five, but a stolen admin handing out Administrator to
+  throwaway roles will.
 - It needs View Audit Log, and Manage Roles to do the stripping. `/doctor`
   lists both with the rest.
+
+## Raid guard
+
+`/config raid on` kicks accounts younger than `minage` days as they join, and
+writes a case for each. That is for the raid you can see coming.
+
+`/config raidauto on` is for the one you cannot. Beadle counts joins per
+server; when `raidjoins` accounts arrive inside `raidwindow` seconds it turns
+the guard on by itself for thirty minutes, writes a `raidmode` case saying how
+many joined, and messages the owner if there is no log channel to say it in.
+The next thirty minutes of joins are checked against `minage`, and the guard
+turns itself off again when the window runs out.
+
+```
+/config raidauto on
+/config raidjoins 8      (3 to 100)
+/config raidwindow 20    (5 to 300 seconds)
+/config minage 7
+```
+
+Worth knowing:
+
+- It is off by default. Turning it on means a busy launch or a front-page post
+  that brings eight people in twenty seconds will kick the accounts that are
+  too new, so set `raidjoins` and `minage` for your server first.
+- `/config raid off` while it is on stops it immediately, and the automatic
+  guard will not fight you back until the next burst.
+- Kicks need Kick Members, and a role above theirs. `/doctor` says if either is
+  missing.
 
 ## How it works
 
@@ -305,6 +364,11 @@ write leaves the version before it in `data/beadle.db.bak`.
 If the file is corrupt the bot refuses to boot and says which file and why,
 rather than starting empty and writing over it. That is the one behaviour worth
 knowing before you deploy it: a broken file is a stop, not a fresh start.
+
+Each time the bot starts on an existing file it copies that file to
+`data/backups/beadle-YYYY-MM-DD.db`, once per day, and keeps the newest seven.
+The `.bak` file is the previous write; the dated folder is the version from
+before the day went wrong.
 
 Temporary bans are checked by a timer, not by sleeping until they are due, so a
 restart does not lose them. When a ban is due the bot marks it expired, unbans
@@ -323,7 +387,6 @@ Deliberately, for now:
 - no tickets or support channels
 - no music, levels or economy
 - no appeal portal, only a link to yours
-- no per-role automod exemptions beyond staff
 - no translations
 
 If you need a dashboard, [Sapphire](https://sapphirejs.dev) or

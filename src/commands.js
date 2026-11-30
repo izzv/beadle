@@ -1,4 +1,5 @@
 import {
+  AttachmentBuilder,
   EmbedBuilder,
   GatewayIntentBits,
   MessageFlags,
@@ -14,6 +15,7 @@ import {
   labelOf,
 } from "./cases.js";
 import { diagnose, renderDiagnosis } from "./doctor.js";
+import { csvOf, exportOf } from "./export.js";
 import {
   BAN_MAX,
   TIMEOUT_MAX,
@@ -25,12 +27,21 @@ import {
 import { about, canBanId, refusal } from "./hierarchy.js";
 import { createLogger } from "./logger.js";
 import { buildFilter, clampCount, matches, summary, tooOld } from "./purge.js";
-import { SETTINGS, colourOf, parse } from "./settings.js";
+import { SETTINGS, colourOf, idList, parse } from "./settings.js";
 
 const log = createLogger("commands");
 
 const MOD = PermissionFlagsBits;
-const CLEARABLE = new Set(["logs", "staff", "appeal", "colour", "linkallow", "trusted"]);
+const CLEARABLE = new Set([
+  "logs",
+  "staff",
+  "appeal",
+  "colour",
+  "linkallow",
+  "trusted",
+  "exemptchannels",
+  "exemptroles",
+]);
 const ephemeral = (content) => ({ content, flags: MessageFlags.Ephemeral });
 const staff = (builder) => builder.setDefaultMemberPermissions(MOD.ModerateMembers);
 
@@ -40,15 +51,32 @@ export function isModerator(interaction, settings) {
   return Boolean(interaction.member?.roles?.cache?.has(settings.staff));
 }
 
-function configCommand() {
+const AUTOMOD_SETTINGS = new Set([
+  "automod",
+  "invites",
+  "links",
+  "linkallow",
+  "spam",
+  "spamwindow",
+  "mentions",
+  "caps",
+  "emojis",
+  "duplicates",
+  "exemptchannels",
+  "exemptroles",
+]);
+
+function settingsCommand({ name, description, names }) {
   const builder = new SlashCommandBuilder()
-    .setName("config")
-    .setDescription("how beadle behaves in this server")
+    .setName(name)
+    .setDescription(description)
     .setDefaultMemberPermissions(MOD.ManageGuild);
 
-  for (const [name, setting] of Object.entries(SETTINGS)) {
+  for (const settingName of names) {
+    const setting = SETTINGS[settingName];
+
     builder.addSubcommand((subcommand) => {
-      subcommand.setName(name).setDescription(setting.description);
+      subcommand.setName(settingName).setDescription(setting.description);
 
       if (setting.type === "channel") {
         subcommand.addChannelOption((option) =>
@@ -80,6 +108,15 @@ function configCommand() {
           option.setName("value").setDescription(setting.description).setMaxLength(setting.max).setRequired(false),
         );
       }
+      if (setting.type === "channels" || setting.type === "roles") {
+        subcommand.addStringOption((option) =>
+          option
+            .setName("value")
+            .setDescription(setting.description)
+            .setMaxLength(setting.length ?? 600)
+            .setRequired(false),
+        );
+      }
       if (setting.type === "choice") {
         subcommand.addStringOption((option) =>
           option
@@ -95,6 +132,22 @@ function configCommand() {
   }
 
   return builder;
+}
+
+function configCommand() {
+  return settingsCommand({
+    name: "config",
+    description: "how beadle behaves in this server",
+    names: Object.keys(SETTINGS).filter((name) => !AUTOMOD_SETTINGS.has(name)),
+  });
+}
+
+function automodCommand() {
+  return settingsCommand({
+    name: "automod",
+    description: "the filters, and the channels and roles they leave alone",
+    names: Object.keys(SETTINGS).filter((name) => AUTOMOD_SETTINGS.has(name)),
+  });
 }
 
 const reasonOption = (option) =>
@@ -337,6 +390,18 @@ export const commands = [
   ),
 
   new SlashCommandBuilder()
+    .setName("export")
+    .setDescription("download this server's cases as json or csv")
+    .setDefaultMemberPermissions(MOD.ManageGuild)
+    .addStringOption((option) =>
+      option
+        .setName("format")
+        .setDescription("json keeps everything, csv opens in a spreadsheet")
+        .addChoices({ name: "json", value: "json" }, { name: "csv", value: "csv" })
+        .setRequired(false),
+    ),
+
+  new SlashCommandBuilder()
     .setName("doctor")
     .setDescription("check this server's setup against what beadle needs")
     .setDefaultMemberPermissions(MOD.ManageGuild),
@@ -347,6 +412,7 @@ export const commands = [
 
   new SlashCommandBuilder().setName("about").setDescription("what beadle is, and where its code lives"),
   configCommand(),
+  automodCommand(),
 ].map((command) => command.toJSON());
 
 async function announce({ interaction, settings, record }) {
@@ -668,7 +734,9 @@ async function warn({ interaction, store, settings }) {
     reason: reason ?? "no reason given",
   });
 
-  const active = store.warnings(interaction.guildId, user.id).filter((entry) => !entry.escalated);
+  const active = store
+    .warnings(interaction.guildId, user.id, { decayDays: settings.warndecay })
+    .filter((entry) => !entry.escalated);
   const action = escalationAction({ active: active.length, threshold: settings.warnthreshold, action: settings.warnaction });
 
   if (!action) {
@@ -749,7 +817,9 @@ async function escalate({ interaction, store, settings, member, user, action }) 
 
 async function warnings({ interaction, store, settings }) {
   const user = interaction.options.getUser("user", true);
-  const active = store.warnings(interaction.guildId, user.id).filter((entry) => !entry.escalated);
+  const active = store
+    .warnings(interaction.guildId, user.id, { decayDays: settings.warndecay })
+    .filter((entry) => !entry.escalated);
 
   const embed = new EmbedBuilder()
     .setColor(colourOf(settings))
@@ -758,7 +828,9 @@ async function warnings({ interaction, store, settings }) {
     .setFooter({
       text:
         settings.warnthreshold > 0
-          ? `${active.length} of ${settings.warnthreshold}, then ${settings.warnaction}`
+          ? `${active.length} of ${settings.warnthreshold}, then ${settings.warnaction}${
+              settings.warndecay > 0 ? ` · nothing over ${settings.warndecay} days counts` : ""
+            }`
           : `${active.length} active, escalation is off`,
     });
 
@@ -1121,6 +1193,8 @@ function describe(name, value) {
   const setting = SETTINGS[name];
   if (setting.type === "channel") return `<#${value}>`;
   if (setting.type === "role") return `<@&${value}>`;
+  if (setting.type === "channels") return idList(value).map((id) => `<#${id}>`).join(", ");
+  if (setting.type === "roles") return idList(value).map((id) => `<@&${id}>`).join(", ");
   if (setting.type === "boolean") return value ? "on" : "off";
   if (setting.type === "integer") return `${value}${setting.unit ? ` ${setting.unit}` : ""}`;
   return `\`${value}\``;
@@ -1174,6 +1248,25 @@ async function doctor({ interaction, store }) {
   return interaction.reply({ content: renderDiagnosis(rows), flags: MessageFlags.Ephemeral });
 }
 
+async function exportCases({ interaction, store, settings }) {
+  const format = (interaction.options.getString("format") ?? "json").toLowerCase();
+  const records = store.casesFor(interaction.guildId);
+
+  const text =
+    format === "csv"
+      ? csvOf(records)
+      : JSON.stringify(exportOf({ guildId: interaction.guildId, settings, records }), null, 2);
+
+  const name = `beadle-${interaction.guildId}-${new Date().toISOString().slice(0, 10)}.${format}`;
+  const file = new AttachmentBuilder(Buffer.from(text, "utf8"), { name });
+
+  return interaction.reply({
+    content: `${records.length} case${records.length === 1 ? "" : "s"} in ${name}.`,
+    files: [file],
+    flags: MessageFlags.Ephemeral,
+  });
+}
+
 async function aboutCommand({ interaction, client }) {
   const guilds = client.guilds.cache.size;
   const uptime = formatDuration(Date.now() - client.readyTimestamp);
@@ -1219,6 +1312,8 @@ export const handlers = {
   nick,
   modstats,
   config: configure,
+  automod: configure,
+  export: exportCases,
   doctor,
   help,
   about: aboutCommand,
@@ -1259,7 +1354,7 @@ export async function handleCommand(interaction, context) {
   const settings = context.store.settings(interaction.guildId);
 
   if (
-    (interaction.commandName === "config" || interaction.commandName === "doctor") &&
+    ["config", "automod", "doctor", "export"].includes(interaction.commandName) &&
     !interaction.memberPermissions?.has(MOD.ManageGuild)
   ) {
     return interaction.reply(ephemeral("You need Manage Server for that."));

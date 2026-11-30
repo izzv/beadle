@@ -10,6 +10,7 @@ import {
   KIND_LABELS,
   NukeWatch,
   categoryOf,
+  dangerousGrants,
   nukeReason,
   ownerAlert,
   stripRefusal,
@@ -20,6 +21,7 @@ import {
   Recorder,
   capsRatio,
   countEmojis,
+  exemptFromAutomod,
   hasDisallowedLink,
   hasInvite,
   hostsIn,
@@ -38,6 +40,7 @@ import { start } from "../src/bot.js";
 import { commands, handlers } from "../src/commands.js";
 import { config, problems } from "../src/config.js";
 import { diagnose, renderDiagnosis } from "../src/doctor.js";
+import { csvCell, csvOf, exportOf } from "../src/export.js";
 import {
   BAN_MAX,
   TIMEOUT_MAX,
@@ -53,6 +56,13 @@ import {
   resolveOptions,
 } from "../src/prefix.js";
 import { buildFilter, clampCount, matches, summary, tooOld } from "../src/purge.js";
+import {
+  JoinWatch,
+  RAID_MINUTES,
+  raidActive,
+  raidAlert,
+  raidReason,
+} from "../src/raid.js";
 import { DEFAULTS, SETTINGS, allowedHosts, colourOf, parse } from "../src/settings.js";
 import { Store, backupOf } from "../src/store.js";
 
@@ -174,7 +184,12 @@ await check("a ban on someone who left still respects the owner and me", () => {
 await check("every setting has a default and a parser that knows it", () => {
   for (const [name, setting] of Object.entries(SETTINGS)) {
     assert.ok(name in DEFAULTS, `${name} has no default`);
-    assert.ok(["channel", "role", "integer", "boolean", "string", "choice"].includes(setting.type), `${name} type`);
+    assert.ok(
+      ["channel", "role", "channels", "roles", "integer", "boolean", "string", "choice"].includes(
+        setting.type,
+      ),
+      `${name} type`,
+    );
     assert.ok(setting.description?.length > 10, `${name} needs a description`);
 
     if (setting.type === "integer") {
@@ -209,6 +224,19 @@ await check("settings parse their own values", () => {
 
   assert.equal(DEFAULTS.trusted, null);
   assert.deepEqual(parse("trusted", { id: "789" }), { value: "789" });
+
+  assert.equal(DEFAULTS.warndecay, 30);
+  assert.equal(parse("warndecay", 1_000).value, 365);
+  assert.equal(parse("warndecay", 0).value, 0, "0 means they never expire");
+
+  assert.equal(DEFAULTS.raidauto, false);
+  assert.equal(parse("raidjoins", 1_000).value, 100);
+
+  assert.deepEqual(parse("exemptchannels", "<#11111> #22222 33333"), { value: "11111,22222,33333" });
+  assert.deepEqual(parse("exemptroles", "<@&44444> <@&44444>"), { value: "44444" }, "one id is one entry");
+  assert.match(parse("exemptroles", "<@&12>").error, /at least one role/, "a number too short to be an id is not one");
+  assert.match(parse("exemptroles", "nobody").error, /at least one role/);
+  assert.match(parse("exemptchannels", "  ").error, /at least one channel/);
 
   assert.equal(DEFAULTS.prefix, "?");
   assert.deepEqual(parse("prefix", "!"), { value: "!" });
@@ -672,12 +700,14 @@ await check("every command is named, described and unique", () => {
   assert.equal(new Set(names).size, names.length, "two commands with one name is a 400 from Discord");
   assert.deepEqual([...names].sort(), [
     "about",
+    "automod",
     "ban",
     "case",
     "config",
     "deletecase",
     "delwarn",
     "doctor",
+    "export",
     "help",
     "history",
     "kick",
@@ -715,7 +745,7 @@ await check("the risky commands are staff only, and config is admin only", () =>
   const manage = String(PermissionFlagsBits.ManageGuild);
 
   for (const command of commands) {
-    if (command.name === "config" || command.name === "doctor") {
+    if (["config", "automod", "doctor", "export"].includes(command.name)) {
       assert.equal(command.default_member_permissions, manage, `${command.name} is admin only`);
       continue;
     }
@@ -729,17 +759,30 @@ await check("the risky commands are staff only, and config is admin only", () =>
   }
 });
 
-await check("every setting has a /config subcommand that matches its type", () => {
-  const settings = commands.find((command) => command.name === "config");
-  assert.deepEqual(settings.options.map((option) => option.name), Object.keys(SETTINGS));
+await check("every setting has a subcommand that matches its type", () => {
+  const subcommands = commands
+    .filter((command) => command.name === "config" || command.name === "automod")
+    .flatMap((command) => command.options);
+
+  assert.deepEqual(
+    subcommands.map((option) => option.name).sort(),
+    Object.keys(SETTINGS).sort(),
+    "every setting is reachable, and nothing else is",
+  );
+
+  for (const command of commands.filter((entry) => entry.name === "config" || entry.name === "automod")) {
+    assert.ok(command.options.length <= 25, `${command.name} is over Discord's subcommand limit`);
+  }
 
   for (const [name, setting] of Object.entries(SETTINGS)) {
-    const option = settings.options.find((entry) => entry.name === name).options[0];
+    const option = subcommands.find((entry) => entry.name === name).options[0];
     assert.ok(!option.required, `${name} can be left out`);
 
     const expected = {
       channel: 7,
       role: 8,
+      channels: 3,
+      roles: 3,
       boolean: 5,
       integer: 4,
       string: 3,
@@ -754,6 +797,9 @@ await check("every setting has a /config subcommand that matches its type", () =
     }
 
     if (setting.type === "string") assert.equal(option.max_length, setting.max, `${name} length`);
+    if (setting.type === "channels" || setting.type === "roles") {
+      assert.equal(option.max_length, setting.length, `${name} length`);
+    }
 
     if (setting.type === "choice") {
       assert.deepEqual(option.choices.map((choice) => choice.value), setting.choices);
@@ -944,14 +990,45 @@ await check("/help lists every command and the prefix in use", async () => {
   assert.match(embed.footer.text, /prefix here: !/);
 });
 
-await check("anti-nuke only counts the three things that end a server", () => {
+await check("anti-nuke counts what ends a server, including a quiet permission grant", () => {
   assert.equal(categoryOf(AuditLogEvent.ChannelDelete), "channel");
   assert.equal(categoryOf(AuditLogEvent.RoleDelete), "role");
   assert.equal(categoryOf(AuditLogEvent.MemberBanAdd), "ban");
+  assert.equal(categoryOf(AuditLogEvent.RoleUpdate), "escalation");
   assert.equal(categoryOf(AuditLogEvent.MessageDelete), null);
   assert.equal(categoryOf(AuditLogEvent.MemberKick), null, "a kick is not a nuke");
   assert.equal(categoryOf(undefined), null);
   assert.equal(KIND_LABELS.channel, "channels deleted");
+  assert.equal(KIND_LABELS.escalation, "permission grants");
+});
+
+await check("a permission grant counts, and a role rename does not", () => {
+  const bit = (name) => String(PermissionFlagsBits[name]);
+
+  assert.deepEqual(dangerousGrants([{ key: "name", old: "a", new: "b" }]), []);
+  assert.deepEqual(
+    dangerousGrants([{ key: "permissions", old: "0", new: bit("Administrator") }]),
+    ["Administrator"],
+  );
+  assert.deepEqual(
+    dangerousGrants([{ key: "permissions", old: bit("Administrator"), new: bit("Administrator") }]),
+    [],
+    "a permission they already had is not a grant",
+  );
+  assert.deepEqual(
+    dangerousGrants([{ key: "permissions", old: bit("Administrator"), new: "0" }]),
+    [],
+    "taking a permission away is not an escalation",
+  );
+
+  const both = dangerousGrants([
+    { key: "permissions", old: "0", new: String(PermissionFlagsBits.Administrator | PermissionFlagsBits.ManageWebhooks) },
+  ]);
+  assert.deepEqual(both.sort(), ["Administrator", "ManageWebhooks"]);
+
+  assert.deepEqual(dangerousGrants([{ key: "permissions" }]), []);
+  assert.deepEqual(dangerousGrants(null), []);
+  assert.deepEqual(dangerousGrants([{ key: "permissions", old: "0", new: "nonsense" }]), []);
 });
 
 await check("the counter trips at the threshold and not before", () => {
@@ -1064,6 +1141,71 @@ await check("the anti-nuke case says what tripped it", () => {
   );
   assert.equal(nukeReason({ count: 2, kind: "ban", windowSeconds: 30 }), "2 bans in 30 seconds");
   assert.match(nukeReason({ count: 1, kind: "nonsense", windowSeconds: 5 }), /destructive actions/);
+  assert.equal(
+    nukeReason({ count: 2, kind: "escalation", windowSeconds: 60, detail: "granted Administrator" }),
+    "2 permission grants in 60 seconds: granted Administrator",
+  );
+});
+
+await check("nuke counts are written down, so a restart does not clear the danger", () => {
+  const watch = new NukeWatch();
+  const options = { threshold: 3, windowMs: 60_000 };
+
+  watch.record("g", "actor", "channel", { ...options, now: 1_000 });
+  watch.record("g", "actor", "channel", { ...options, now: 2_000 });
+
+  const state = watch.snapshot();
+  const restored = new NukeWatch().restore(JSON.parse(JSON.stringify(state)), 2_500);
+  assert.equal(restored.record("g", "actor", "channel", { ...options, now: 3_000 }).trigger, true);
+
+  const stale = new NukeWatch().restore(state, 10 * 60_000);
+  assert.equal(
+    stale.record("g", "actor", "channel", { ...options, now: 10 * 60_000 }).trigger,
+    false,
+    "counts from an old run fall out of the window",
+  );
+
+  const store = new Store(":memory:");
+  assert.deepEqual(store.watchState(), {}, "nothing to wait for at first");
+  assert.equal(store.setWatchState(state), true);
+  assert.deepEqual(store.watchState(), state);
+  assert.equal(store.setWatchState(state), false, "the same counts are not written twice");
+});
+
+await check("a burst of joins turns the raid guard on by itself", () => {
+  const joins = new JoinWatch();
+  const options = { threshold: 3, windowMs: 20_000 };
+  const at = (now) => joins.join("g", { ...options, now });
+
+  assert.equal(at(0).trigger, false);
+  assert.equal(at(1_000).trigger, false);
+
+  const burst = at(2_000);
+  assert.equal(burst.trigger, true);
+  assert.equal(burst.count, 3);
+
+  assert.equal(joins.join("other", { ...options, now: 2_000 }).trigger, false, "servers count apart");
+  assert.equal(joins.join("g", { ...options, threshold: 0, now: 2_001 }).trigger, false);
+
+  joins.sweep(25_000);
+  assert.equal(at(25_000).trigger, false, "the burst that is over does not count");
+
+  assert.equal(raidActive({ settings: { raid: false }, until: 0 }), false);
+  assert.equal(raidActive({ settings: { raid: true }, until: 0 }), true);
+  assert.equal(raidActive({ settings: { raid: false }, until: 50_000, now: 10_000 }), true);
+  assert.equal(raidActive({ settings: { raid: false }, until: 5_000, now: 10_000 }), false, "the window ends");
+
+  const until = 1_800_000;
+  const reason = raidReason({ count: 9, windowSeconds: 20, until });
+  assert.match(reason, /9 accounts/);
+  assert.match(reason, /20 seconds/);
+  assert.match(reason, /raid guard is on until/);
+
+  const alert = raidAlert({ guildName: "Guild", count: 9, windowSeconds: 20, until });
+  assert.match(alert, /\*\*Guild\*\*/);
+  assert.match(alert, /<t:1800:t>/);
+  assert.match(alert, /\/config logs/);
+  assert.ok(RAID_MINUTES > 0);
 });
 
 await check("anti-nuke is wired to the audit log, one guard, and the sweep", () => {
@@ -1075,12 +1217,110 @@ await check("anti-nuke is wired to the audit log, one guard, and the sweep", () 
   assert.match(source, /context\.watch\.sweep\(\)/);
   assert.match(source, /type: "antinuke"/);
   assert.match(source, /trusted\(\{ roleId: settings\.trusted/);
-  assert.match(source, /if \(!logged\) await dmOwner\(/);
+  assert.match(source, /dangerousGrants\(entry\.changes\)/);
+  assert.match(source, /setWatchState\(context\.watch\.snapshot\(\)\)/);
+  assert.match(source, /context\.raid\.join\(/);
+  assert.match(source, /text: ownerAlert\(\{ record, extra \}\)/);
+  assert.match(source, /text: raidAlert\(/);
   assert.match(
     source,
     /logLine\(\{ guild, settings, record, extra \}\)/,
     "the log line carries whether the strip worked",
   );
+});
+
+await check("warnings stop counting after their decay, and stay on the record", () => {
+  const store = new Store(":memory:");
+  const now = Date.UTC(2026, 5, 1);
+  const day = 86_400_000;
+
+  store.addCase({ guildId: "g", type: "warn", targetId: "u", at: now - 45 * day });
+  store.addCase({ guildId: "g", type: "warn", targetId: "u", at: now - 5 * day });
+  store.addCase({ guildId: "g", type: "warn", targetId: "u", at: now - 1 * day, deleted: true });
+
+  assert.equal(store.warnings("g", "u").length, 2, "with no decay every live one counts");
+  assert.equal(store.warnings("g", "u", { decayDays: 30, now }).length, 1);
+  assert.equal(store.casesForUser("g", "u").length, 3, "the old warning is still on the record");
+});
+
+await check("automod leaves the channels and roles you exempt alone", () => {
+  const everyone = { roles: { cache: { has: () => false } } };
+  const settings = { ...DEFAULTS, exemptchannels: "111,222", exemptroles: "333" };
+
+  assert.equal(exemptFromAutomod({ channelId: "111", member: everyone, settings }), true);
+  assert.equal(exemptFromAutomod({ channelId: "999", member: everyone, settings }), false);
+
+  const helper = { roles: { cache: { has: (id) => id === "333" } } };
+  assert.equal(exemptFromAutomod({ channelId: "999", member: helper, settings }), true);
+
+  assert.equal(exemptFromAutomod({ channelId: "999", member: everyone, settings: DEFAULTS }), false);
+  assert.equal(exemptFromAutomod({}), false);
+  assert.equal(exemptFromAutomod({ channelId: "111", settings: { exemptchannels: null } }), false);
+});
+
+await check("cases export as json and csv", () => {
+  const records = [
+    {
+      number: 1,
+      at: Date.UTC(2026, 0, 2),
+      type: "warn",
+      targetId: "1",
+      targetTag: "a#0001",
+      reason: 'said "hi", loudly',
+      deleted: false,
+    },
+    { number: 2, at: Date.UTC(2026, 0, 3), type: "ban", targetId: "2", reason: "line\nbreak" },
+  ];
+
+  const csv = csvOf(records);
+  assert.match(csv.split("\n")[0], /^number,at,type,/);
+  assert.match(csv, /"said ""hi"", loudly"/, "a comma and a quote are quoted properly");
+  assert.match(csv, /2026-01-02T00:00:00.000Z/, "dates are readable");
+  assert.equal(csvCell(null), "");
+  assert.equal(csvCell("plain"), "plain");
+
+  const json = exportOf({
+    guildId: "g",
+    settings: { ...DEFAULTS, logs: "c", guildId: "g" },
+    records,
+    now: 0,
+  });
+
+  assert.equal(json.guildId, "g");
+  assert.equal(json.count, 2);
+  assert.equal(json.cases.length, 2);
+  assert.equal(json.settings.guildId, undefined, "the guild id lives at the top, not in settings");
+  assert.equal(json.exportedAt, "1970-01-01T00:00:00.000Z");
+});
+
+await check("a dated backup is kept once a day, and old ones are pruned", () => {
+  const dir = temporary();
+  const file = path.join(dir, "beadle.db");
+
+  const first = new Store(file);
+  first.updateSettings("g", { logs: "x" });
+  first.close();
+
+  const second = new Store(file);
+  second.close();
+
+  const folder = path.join(dir, "backups");
+  const today = new Date().toISOString().slice(0, 10);
+  const todayFile = path.join(folder, `beadle-${today}.db`);
+  assert.ok(fs.existsSync(todayFile), "booting a live file keeps a dated copy");
+
+  for (const day of ["2020-01-01", "2020-01-02", "2020-01-03"]) {
+    fs.writeFileSync(path.join(folder, `beadle-${day}.db`), "{}");
+  }
+
+  new Store(file, { backups: 2 }).close();
+
+  const kept = fs.readdirSync(folder).sort();
+  assert.equal(kept.length, 2, "only the newest ones are kept");
+  assert.deepEqual(kept, [`beadle-2020-01-03.db`, `beadle-${today}.db`]);
+  assert.equal(fs.existsSync(todayFile), true, "today survives the prune");
+
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 await check("the source files carry no comments", () => {
@@ -1094,10 +1334,12 @@ await check("the source files carry no comments", () => {
     "src/config.js",
     "src/doctor.js",
     "src/duration.js",
+    "src/export.js",
     "src/hierarchy.js",
     "src/logger.js",
     "src/prefix.js",
     "src/purge.js",
+    "src/raid.js",
     "src/settings.js",
     "src/store.js",
     "scripts/check.js",

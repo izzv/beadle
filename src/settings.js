@@ -15,14 +15,20 @@ export const DEFAULTS = {
   caps: 70,
   emojis: 10,
   duplicates: true,
+  exemptchannels: null,
+  exemptroles: null,
   warnthreshold: 3,
   warnaction: "timeout",
   warntimeout: 60,
+  warndecay: 30,
   antinuke: true,
   nukethreshold: 5,
   nukewindow: 60,
   trusted: null,
   raid: false,
+  raidauto: false,
+  raidjoins: 8,
+  raidwindow: 20,
   minage: 7,
 };
 
@@ -81,6 +87,18 @@ export const SETTINGS = {
     description: "emojis in one message before it is removed, 0 is off",
   },
   duplicates: { type: "boolean", description: "delete the same message sent three times in a row" },
+  exemptchannels: {
+    type: "channels",
+    max: 25,
+    length: 600,
+    description: "channels automod leaves alone, mentioned or by id, separated by spaces",
+  },
+  exemptroles: {
+    type: "roles",
+    max: 25,
+    length: 600,
+    description: "roles automod leaves alone, mentioned or by id, separated by spaces",
+  },
   warnthreshold: {
     type: "integer",
     min: 0,
@@ -99,6 +117,13 @@ export const SETTINGS = {
     max: 10_080,
     unit: "minutes",
     description: "how long the timeout for reaching them lasts",
+  },
+  warndecay: {
+    type: "integer",
+    min: 0,
+    max: 365,
+    unit: "days",
+    description: "how long a warning counts toward the threshold, 0 means forever",
   },
   antinuke: {
     type: "boolean",
@@ -123,6 +148,24 @@ export const SETTINGS = {
     description: "a role anti-nuke never counts, for people who clean up on purpose",
   },
   raid: { type: "boolean", description: "kick new accounts until you turn it off again" },
+  raidauto: {
+    type: "boolean",
+    description: "turn the raid guard on by itself when a burst of accounts joins",
+  },
+  raidjoins: {
+    type: "integer",
+    min: 3,
+    max: 100,
+    unit: "joins",
+    description: "joins inside the window that count as a raid",
+  },
+  raidwindow: {
+    type: "integer",
+    min: 5,
+    max: 300,
+    unit: "seconds",
+    description: "how long those joins are counted over",
+  },
   minage: {
     type: "integer",
     min: 1,
@@ -186,6 +229,22 @@ export function parse(name, raw) {
     return { value: text };
   }
 
+  if (setting.type === "channels" || setting.type === "roles") {
+    const text = String(raw ?? "");
+    const ids = text
+      .split(/[\s,]+/)
+      .map((token) => token.replace(/[<#@&!>]/g, ""))
+      .filter((token) => /^\d{5,25}$/.test(token));
+
+    if (!ids.length) {
+      return { error: setting.type === "channels" ? "mention at least one channel" : "mention at least one role" };
+    }
+
+    const unique = [...new Set(ids)];
+    if (unique.length > setting.max) return { error: `keep it to ${setting.max} of them` };
+    return { value: unique.join(",") };
+  }
+
   const id = typeof raw === "string" ? raw.trim() : raw?.id;
   if (!id) return { error: "there is nothing to save" };
   return { value: String(id) };
@@ -193,6 +252,13 @@ export function parse(name, raw) {
 
 export function colourOf(settings) {
   return Number.parseInt(String(settings.colour ?? DEFAULTS.colour).slice(1), 16);
+}
+
+export function idList(value) {
+  return String(value ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean);
 }
 
 export function allowedHosts(settings) {

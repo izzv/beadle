@@ -1,16 +1,58 @@
-import { AuditLogEvent } from "discord.js";
+import { AuditLogEvent, PermissionFlagsBits } from "discord.js";
 
 const KINDS = new Map([
   [AuditLogEvent.ChannelDelete, "channel"],
   [AuditLogEvent.RoleDelete, "role"],
   [AuditLogEvent.MemberBanAdd, "ban"],
+  [AuditLogEvent.RoleUpdate, "escalation"],
 ]);
 
 export const KIND_LABELS = {
   channel: "channels deleted",
   role: "roles deleted",
   ban: "bans",
+  escalation: "permission grants",
 };
+
+const DANGEROUS = [
+  ["Administrator", PermissionFlagsBits.Administrator],
+  ["ManageGuild", PermissionFlagsBits.ManageGuild],
+  ["ManageRoles", PermissionFlagsBits.ManageRoles],
+  ["ManageChannels", PermissionFlagsBits.ManageChannels],
+  ["BanMembers", PermissionFlagsBits.BanMembers],
+  ["ManageWebhooks", PermissionFlagsBits.ManageWebhooks],
+];
+
+function bitsOf(value) {
+  if (value === null || value === undefined) return 0n;
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number") return BigInt(Math.trunc(value));
+  if (typeof value === "string") {
+    try {
+      return BigInt(value.trim() || "0");
+    } catch {
+      return 0n;
+    }
+  }
+  if (typeof value.bitfield === "bigint") return value.bitfield;
+  if (typeof value.bitfield === "number") return BigInt(value.bitfield);
+  return 0n;
+}
+
+export function dangerousGrants(changes = []) {
+  const granted = new Set();
+
+  for (const change of Array.isArray(changes) ? changes : []) {
+    if (change?.key !== "permissions") continue;
+
+    const added = bitsOf(change.new) & ~bitsOf(change.old);
+    for (const [name, bit] of DANGEROUS) {
+      if ((added & bit) === bit) granted.add(name);
+    }
+  }
+
+  return [...granted];
+}
 
 export function categoryOf(action) {
   return KINDS.get(action) ?? null;
@@ -70,6 +112,31 @@ export class NukeWatch {
     this.windows.clear();
     this.fired.clear();
   }
+
+  snapshot() {
+    return {
+      entries: Object.fromEntries(this.entries),
+      windows: Object.fromEntries(this.windows),
+      fired: Object.fromEntries(this.fired),
+    };
+  }
+
+  restore(state = {}, now = Date.now()) {
+    const list = (value) => (Array.isArray(value) ? value.filter((at) => Number.isFinite(at)) : []);
+
+    this.entries = new Map(
+      Object.entries(state?.entries ?? {}).map(([key, value]) => [key, list(value)]),
+    );
+    this.windows = new Map(
+      Object.entries(state?.windows ?? {}).filter(([, ms]) => Number.isFinite(Number(ms))),
+    );
+    this.fired = new Map(
+      Object.entries(state?.fired ?? {}).filter(([, at]) => Number.isFinite(Number(at))),
+    );
+
+    this.sweep(now);
+    return this;
+  }
 }
 
 export function stripRefusal({
@@ -109,6 +176,7 @@ export function ownerAlert({ record, extra }) {
     .join("\n");
 }
 
-export function nukeReason({ count, kind, windowSeconds }) {
-  return `${count} ${KIND_LABELS[kind] ?? "destructive actions"} in ${windowSeconds} seconds`;
+export function nukeReason({ count, kind, windowSeconds, detail = null }) {
+  const base = `${count} ${KIND_LABELS[kind] ?? "destructive actions"} in ${windowSeconds} seconds`;
+  return detail ? `${base}: ${detail}` : base;
 }

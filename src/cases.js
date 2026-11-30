@@ -19,6 +19,8 @@ export const COLOURS = {
   automod: 0x9b59b6,
   raid: 0x9b59b6,
   antinuke: 0x992d22,
+  raidmode: 0x9b59b6,
+  escalation: 0x992d22,
   role: 0x5865f2,
   nick: 0x5865f2,
 };
@@ -39,6 +41,8 @@ const LABELS = {
   automod: "Automod",
   raid: "Raid guard",
   antinuke: "Anti-nuke",
+  raidmode: "Raid mode",
+  escalation: "Permission escalation",
   role: "Roles changed",
   nick: "Nickname changed",
 };

@@ -1,10 +1,13 @@
-import { allowedHosts } from "./settings.js";
+import { raidActive } from "./raid.js";
+import { allowedHosts, idList } from "./settings.js";
 
 export function diagnose({
   settings,
   hasChannel = () => true,
   hasRole = () => true,
   bot = null,
+  raidUntil = 0,
+  now = Date.now(),
 }) {
   const rows = [];
 
@@ -36,9 +39,14 @@ export function diagnose({
       : "not set, only people with Discord's own permissions can moderate",
   );
 
+  const decay =
+    settings.warndecay > 0
+      ? `, and stop counting after ${settings.warndecay} days`
+      : ", and never expire";
+
   const escalation =
     settings.warnthreshold > 0 && settings.warnaction !== "none"
-      ? `${settings.warnthreshold} warnings then ${settings.warnaction}`
+      ? `${settings.warnthreshold} warnings then ${settings.warnaction}${decay}`
       : "off";
 
   add("warning escalation", settings.warnthreshold > 0, escalation);
@@ -55,6 +63,17 @@ export function diagnose({
 
   add("filters", settings.automod ? filters.length > 0 : true, filters.join(", ") || "none");
 
+  const exempt = [
+    ...idList(settings.exemptchannels).map((id) => `<#${id}>`),
+    ...idList(settings.exemptroles).map((id) => `<@&${id}>`),
+  ];
+
+  add(
+    "automod exemptions",
+    true,
+    exempt.length ? exempt.join(", ") : "none, so every channel and role is filtered",
+  );
+
   add(
     "appeal link",
     true,
@@ -66,7 +85,7 @@ export function diagnose({
     !settings.antinuke || settings.nukethreshold > 0,
     settings.antinuke
       ? settings.nukethreshold > 0
-        ? `${settings.nukethreshold} actions in ${settings.nukewindow}s`
+        ? `${settings.nukethreshold} actions in ${settings.nukewindow}s, permission grants included`
         : "on, but with no threshold set, so nothing trips it"
       : "off",
   );
@@ -81,10 +100,20 @@ export function diagnose({
       : "not set, so anti-nuke counts every role",
   );
 
+  const auto = settings.raidauto
+    ? `auto at ${settings.raidjoins} joins in ${settings.raidwindow}s`
+    : "auto off";
+
+  const raiding = raidActive({ settings, until: raidUntil, now });
+
   add(
     "raid guard",
     !settings.raid || settings.minage > 0,
-    settings.raid ? `accounts younger than ${settings.minage} days are kicked` : "off",
+    raiding
+      ? `${settings.raid ? "on" : `on until <t:${Math.floor(Number(raidUntil) / 1_000)}:t>`}, kicking accounts younger than ${settings.minage} days · ${auto}`
+      : settings.raidauto
+        ? `off, turns itself on at ${settings.raidjoins} joins in ${settings.raidwindow}s`
+        : "off, and not set to come on by itself",
   );
 
   if (bot) {

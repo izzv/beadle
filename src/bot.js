@@ -9,17 +9,19 @@ import {
 import {
   NukeWatch,
   categoryOf,
+  dangerousGrants,
   nukeReason,
   ownerAlert,
   stripRefusal,
   trusted,
 } from "./antinuke.js";
-import { Recorder, inspect } from "./automod.js";
+import { Recorder, exemptFromAutomod, inspect } from "./automod.js";
 import { buildEmbed } from "./cases.js";
 import { commands, handleCommand } from "./commands.js";
 import { config, problems } from "./config.js";
 import { createLogger } from "./logger.js";
 import { createAdapter, parsePrefix, resolveOptions } from "./prefix.js";
+import { JoinWatch, RAID_MINUTES, raidActive, raidAlert, raidReason } from "./raid.js";
 import { Store } from "./store.js";
 
 const log = createLogger("beadle");
@@ -58,17 +60,17 @@ async function logLine({ guild, settings, record, extra = null }) {
   return true;
 }
 
-async function dmOwner({ guild, client, record, extra }) {
-  if (!guild.ownerId) return false;
+async function dmOwner({ guild, client, text }) {
+  if (!guild.ownerId || !text) return false;
 
   const owner = await client.users.fetch(guild.ownerId).catch(() => null);
   if (!owner?.send) return false;
 
   return owner
-    .send(ownerAlert({ record, extra }))
+    .send(text)
     .then(() => true)
     .catch((error) => {
-      log.warn("could not message the owner about anti-nuke", error);
+      log.warn("could not message the owner about a burst of trouble", error);
       return false;
     });
 }
@@ -77,7 +79,12 @@ function exempt(message, settings) {
   if (message.author.bot) return true;
   if (message.member?.permissions?.has(PermissionFlagsBits.ManageMessages)) return true;
   if (settings.staff && message.member?.roles?.cache?.has(settings.staff)) return true;
-  return false;
+
+  return exemptFromAutomod({
+    member: message.member,
+    channelId: message.channelId,
+    settings,
+  });
 }
 
 async function punishAutomod({ message, context, settings, hit, record }) {
@@ -184,6 +191,9 @@ async function onAudit(entry, guild, context) {
   const kind = categoryOf(entry.action);
   if (!kind) return;
 
+  const grants = kind === "escalation" ? dangerousGrants(entry.changes) : [];
+  if (kind === "escalation" && !grants.length) return;
+
   const actorId = entry.executorId;
   if (!actorId || actorId === context.client.user.id) return;
 
@@ -198,7 +208,19 @@ async function onAudit(entry, guild, context) {
     windowMs: settings.nukewindow * 1_000,
   });
 
+  if (verdict.count) context.store.setWatchState(context.watch.snapshot());
   if (!verdict.trigger) return;
+
+  const detail = grants.length
+    ? `${entry.target?.name ? `in ${entry.target.name}, ` : ""}granted ${grants.join(", ")}`
+    : null;
+
+  const reason = nukeReason({
+    count: verdict.count,
+    kind,
+    windowSeconds: settings.nukewindow,
+    detail,
+  });
 
   const me = guild.members.me;
   const member = fetched ?? (await guild.members.fetch(actorId).catch(() => null));
@@ -218,10 +240,7 @@ async function onAudit(entry, guild, context) {
 
   if (!refusal && member) {
     stripped = await member.roles
-      .set(
-        [],
-        `antinuke: ${nukeReason({ count: verdict.count, kind, windowSeconds: settings.nukewindow })}`,
-      )
+      .set([], `antinuke: ${reason}`)
       .then(() => true)
       .catch((error) => {
         log.error("could not strip a nuker's roles", error);
@@ -237,7 +256,7 @@ async function onAudit(entry, guild, context) {
     targetTag: member?.user.tag ?? actorId,
     actorId: context.client.user.id,
     actorTag: context.client.user.tag ?? "beadle",
-    reason: nukeReason({ count: verdict.count, kind, windowSeconds: settings.nukewindow }),
+    reason,
     count: verdict.count,
     source: "antinuke",
   });
@@ -250,12 +269,65 @@ async function onAudit(entry, guild, context) {
 
   const logged = await logLine({ guild, settings, record, extra });
 
-  if (!logged) await dmOwner({ guild, client: context.client, record, extra });
+  if (!logged) {
+    await dmOwner({ guild, client: context.client, text: ownerAlert({ record, extra }) });
+  }
 }
 
 async function onJoin(member, context) {
-  const settings = context.store.settings(member.guild.id);
-  if (!settings.raid) return;
+  const guild = member.guild;
+  const settings = context.store.settings(guild.id);
+
+  const burst = settings.raidauto
+    ? context.raid.join(guild.id, {
+        threshold: settings.raidjoins,
+        windowMs: settings.raidwindow * 1_000,
+      })
+    : null;
+
+  let raiding = raidActive({ settings, until: context.store.raidUntil(guild.id) });
+
+  if (burst?.trigger && !raiding) {
+    const until = Date.now() + RAID_MINUTES * 60_000;
+    context.store.setRaidUntil(guild.id, until);
+    raiding = true;
+
+    const record = context.store.addCase({
+      guildId: guild.id,
+      guildName: guild.name,
+      type: "raidmode",
+      targetId: null,
+      targetTag: null,
+      actorId: context.client.user.id,
+      actorTag: context.client.user.tag ?? "beadle",
+      reason: raidReason({
+        count: burst.count,
+        windowSeconds: settings.raidwindow,
+        until,
+      }),
+      count: burst.count,
+      source: "raid",
+    });
+
+    log.warn(`${guild.name} is being joined in a burst, raid guard on for ${RAID_MINUTES} minutes`);
+
+    const logged = await logLine({ guild, settings, record });
+
+    if (!logged) {
+      await dmOwner({
+        guild,
+        client: context.client,
+        text: raidAlert({
+          guildName: guild.name,
+          count: burst.count,
+          windowSeconds: settings.raidwindow,
+          until,
+        }),
+      });
+    }
+  }
+
+  if (!raiding) return;
 
   const ageDays = (Date.now() - member.user.createdTimestamp) / 86_400_000;
   if (ageDays >= settings.minage) return;
@@ -357,7 +429,8 @@ export async function start() {
     store,
     env,
     recorder: new Recorder(),
-    watch: new NukeWatch(),
+    watch: new NukeWatch().restore(store.watchState()),
+    raid: new JoinWatch(),
   };
 
   let stopping = false;
@@ -432,6 +505,8 @@ export async function start() {
 
   const timer = setInterval(() => {
     context.watch.sweep();
+    context.raid.sweep();
+    context.store.setWatchState(context.watch.snapshot());
     sweep(context).catch((error) => log.error("the sweep failed", error));
   }, env.sweepSeconds * 1_000);
   timer.unref?.();

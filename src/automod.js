@@ -1,3 +1,5 @@
+import { idList } from "./settings.js";
+
 const INVITE = /(?:discord\.gg|discord(?:app)?\.com\/invite)\/[a-z0-9-]+/i;
 const LINK = /https?:\/\/[^\s<>()]+/gi;
 const CUSTOM_EMOJI = /<a?:[a-z0-9_]+:\d+>/gi;
@@ -65,6 +67,18 @@ export function spamCount(history, settings, now = Date.now()) {
   if (!Number.isFinite(window) || window <= 0) return 0;
 
   return history.filter((entry) => now - Number(entry.at) <= window).length;
+}
+
+export function exemptFromAutomod({ member = null, channelId = null, settings = null } = {}) {
+  if (!settings) return false;
+
+  const channels = idList(settings.exemptchannels);
+  if (channelId && channels.includes(String(channelId))) return true;
+
+  const roles = idList(settings.exemptroles);
+  if (!roles.length) return false;
+
+  return roles.some((id) => member?.roles?.cache?.has(id));
 }
 
 export function inspect({ content, message = null, history = [], settings, now = Date.now() }) {

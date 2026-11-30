@@ -52,7 +52,6 @@ export function isModerator(interaction, settings) {
 }
 
 const AUTOMOD_SETTINGS = new Set([
-  "automod",
   "invites",
   "links",
   "linkallow",

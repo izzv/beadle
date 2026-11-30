@@ -215,9 +215,10 @@ to three characters and refuses anything with a space in it.
 
 ## Settings
 
-All of these are per server. The automod ones from `automod` down to
-`exemptroles` are `/automod`; everything else is `/config`. Both work as a
-prefix command too, like `?automod links off`.
+All of these are per server. The filter settings, `invites` through
+`exemptroles`, are `/automod`; everything else, including the master `automod`
+switch, is `/config`. Both work as a prefix command too, like
+`?automod links off`.
 
 | setting | default | what it does |
 | --- | --- | --- |
